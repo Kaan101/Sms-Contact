@@ -15,6 +15,7 @@ import { safeArray, safeString, safeLower, getKeywordMetrics, extractAddress, cl
 import ProviderDashboardAkanTalep from './ProviderDashboard_AkanTalep';
 import TrackerDashboardAkanTalep from './TrackerDashboard_AkanTalep';
 
+const APP_VERSION = 'v1.1.0';
 const MAX_KEYWORD_CHARS = 1000;
 const MAX_KEYWORD_COUNT = 50;
 
@@ -156,7 +157,9 @@ const MatchedRequestRow = React.memo(({ req, onDelete, localSettings }) => {
   );
 });
 
-function WozAgentSearch({ req }) {
+// SALT OKUNUR 4'LÜ AJAN ARAMA BİLEŞENİ (İZOLASYONLU)
+function WozAgentSearch({ req, activeTags }) {
+  const { API_BASE } = useAuth();
   const [results, setResults] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -168,26 +171,23 @@ function WozAgentSearch({ req }) {
     setIsOpen(true);
 
     try {
+      const cleanLocation = extractAddress(req.location) || safeString(req.location);
+      const tagsToSend = Array.isArray(activeTags) && activeTags.length > 0
+        ? activeTags
+        : safeArray(req.tags || req.ai_tags);
+
       const payload = {
         keywords: req.raw_text || req.keywords || '',
-        location: req.location || '',
-        tags: req.tags || req.ai_tags || []
+        location: cleanLocation,
+        tags: tagsToSend
       };
 
-      const response = await fetch(`${API_BASE}/agent/search`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-
-      if (!response.ok) {
-        throw new Error(`API Hatası (${response.status})`);
-      }
-
-      const data = await response.json();
+      const res = await axios.post(`${API_BASE}/agent/search`, payload);
+      const data = res.data || {};
       setResults(Array.isArray(data.results) ? data.results.slice(0, 4) : []);
     } catch (err) {
-      setError(err.message || 'Ajan araması başarısız oldu.');
+      const msg = err.response?.data?.error || err.message || 'Ajan araması başarısız oldu.';
+      setError(msg);
       setResults([]);
     } finally {
       setLoading(false);
@@ -195,37 +195,23 @@ function WozAgentSearch({ req }) {
   };
 
   return (
-    <div style={{ marginTop: '12px', paddingTop: '10px', borderTop: '1px solid #e2e8f0' }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+    <div className="pt-2.5 border-t border-neutral-200/80 w-full">
+      <div className="flex items-center justify-between gap-2">
         <button
           type="button"
           onClick={handleAgentSearch}
           disabled={loading}
-          style={{
-            backgroundColor: '#1e3a8a',
-            color: '#ffffff',
-            border: 'none',
-            borderRadius: '6px',
-            padding: '6px 12px',
-            fontSize: '12px',
-            fontWeight: 600,
-            cursor: loading ? 'not-allowed' : 'pointer'
-          }}
+          className="px-3 py-1.5 bg-blue-900 hover:bg-blue-800 disabled:opacity-60 text-white rounded-lg text-[11px] font-semibold transition flex items-center gap-1.5 cursor-pointer shadow-xs"
         >
-          {loading ? 'Ajan Arıyor...' : 'Ajan ile 4 Aday Bul'}
+          {loading && <Loader2 size={12} className="animate-spin" />}
+          <span>{loading ? 'Ajan Arıyor...' : 'Ajan ile 4 Aday Bul'}</span>
         </button>
 
         {isOpen && (
           <button
             type="button"
             onClick={() => setIsOpen(false)}
-            style={{
-              background: 'transparent',
-              border: 'none',
-              color: '#64748b',
-              fontSize: '12px',
-              cursor: 'pointer'
-            }}
+            className="text-[11px] text-neutral-500 hover:text-neutral-800 font-medium cursor-pointer"
           >
             Listeyi Gizle
           </button>
@@ -233,46 +219,35 @@ function WozAgentSearch({ req }) {
       </div>
 
       {isOpen && (
-        <div
-          style={{
-            marginTop: '10px',
-            backgroundColor: '#f8fafc',
-            border: '1px solid #cbd5e1',
-            borderRadius: '8px',
-            padding: '10px'
-          }}
-        >
-          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px', fontSize: '11px', color: '#475569' }}>
-            <strong>Ajan Önerileri (Salt Okunur)</strong>
-            <span>TEST / MOCK (4 Kayıt)</span>
+        <div className="mt-2.5 bg-white border border-neutral-200 rounded-xl p-3">
+          <div className="flex items-center justify-between mb-2 text-[10px] font-mono text-neutral-500">
+            <strong className="text-neutral-800">Ajan Önerileri (Salt Okunur)</strong>
+            <span className="px-1.5 py-0.5 bg-blue-50 text-blue-700 border border-blue-200 rounded font-bold">
+              TEST / MOCK (4 Kayıt)
+            </span>
           </div>
 
           {error && (
-            <div style={{ color: '#b91c1c', fontSize: '12px' }}>{error}</div>
+            <div className="text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2 text-[11px]">
+              {error}
+            </div>
           )}
 
           {!loading && !error && results.length > 0 && (
-            <div style={{ display: 'grid', gap: '6px' }}>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
               {results.map((item, idx) => (
                 <div
                   key={`${req.id}-agent-${idx}`}
-                  style={{
-                    backgroundColor: '#ffffff',
-                    border: '1px solid #e2e8f0',
-                    borderRadius: '6px',
-                    padding: '8px 10px',
-                    fontSize: '12px',
-                    color: '#0f172a'
-                  }}
+                  className="bg-neutral-50 border border-neutral-200 rounded-lg p-2.5 text-[11px] text-neutral-900"
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600 }}>
-                    <span>{idx + 1}. {item.name}</span>
-                    <span style={{ color: '#1e40af' }}>{item.phone}</span>
+                  <div className="flex items-center justify-between gap-2 font-bold">
+                    <span className="truncate">{idx + 1}. {item.name}</span>
+                    <span className="text-blue-800 font-mono shrink-0">{item.phone}</span>
                   </div>
-                  <div style={{ fontSize: '11px', color: '#475569', marginTop: '2px' }}>
-                    {item.location} • Etiket: {item.matchedTag}
+                  <div className="text-[10px] text-neutral-600 mt-1">
+                    📍 {item.location} • #{item.matchedTag}
                   </div>
-                  <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>
+                  <div className="text-[10px] text-neutral-500 mt-0.5">
                     {item.reason}
                   </div>
                 </div>
@@ -332,97 +307,100 @@ const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTag
   };
 
   return (
-    <div className="p-4 bg-neutral-50 rounded-xl border flex flex-col sm:flex-row justify-between gap-4 text-xs transition hover:border-neutral-300">
-      <div className="space-y-1.5 flex-1">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[10px] font-mono text-neutral-400 font-bold">#REQ-{req.id}</span>
-          {req.request_type === 'BILDIRIM' ? (
-            <span className="text-[9px] font-bold bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200 text-amber-700 flex items-center gap-1"><Bell size={10} /> BİLDİRİM</span>
-          ) : (
-            <span className="text-[9px] font-bold bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200 text-blue-700 flex items-center gap-1"><FileText size={10} /> TALEP</span>
-          )}
-          {req.created_at && <span className="text-[10px] font-mono text-blue-600 bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded font-bold flex items-center gap-1"><Clock size={10} /> {safeDateTime(req.created_at)}</span>}
-          {req.is_urgent && <span className="text-rose-700 bg-rose-50 px-1.5 py-0.5 rounded font-bold border border-rose-200 text-[10px]">ACİL</span>}
-        </div>
-        <p className="font-semibold text-neutral-950 text-sm mt-1">"{req.raw_text}"</p>
-        
-        {/* Talepteki Çerçeveli Etiketleri Göster */}
-        {localTags.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 mt-2">
-            {localTags.map((t, idx) => (
-              <span key={idx} className="group px-2 py-0.5 bg-blue-50 text-blue-700 border border-blue-200/80 rounded-md text-[9px] font-mono font-bold flex items-center gap-1 shadow-2xs transition-colors hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200">
-                <Tag size={9} className="text-blue-500 group-hover:text-rose-500 transition-colors" />
-                #{t}
-                <button 
-                  onClick={(e) => { e.stopPropagation(); handleToggleTag(t); }} 
-                  className="p-0.5 ml-0.5 hover:bg-rose-200/50 rounded-full transition-colors opacity-50 group-hover:opacity-100 cursor-pointer"
-                  title="Etiketi Sil"
-                >
-                  <X size={10} />
-                </button>
-              </span>
-            ))}
+    <div className="p-4 bg-neutral-50 rounded-xl border flex flex-col gap-3 text-xs transition hover:border-neutral-300">
+      <div className="flex flex-col sm:flex-row justify-between gap-4">
+        <div className="space-y-1.5 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[10px] font-mono text-neutral-400 font-bold">#REQ-{req.id}</span>
+            {req.request_type === 'BILDIRIM' ? (
+              <span className="text-[9px] font-bold bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200 text-amber-700 flex items-center gap-1"><Bell size={10} /> BİLDİRİM</span>
+            ) : (
+              <span className="text-[9px] font-bold bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200 text-blue-700 flex items-center gap-1"><FileText size={10} /> TALEP</span>
+            )}
+            {req.created_at && <span className="text-[10px] font-mono text-blue-600 bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded font-bold flex items-center gap-1"><Clock size={10} /> {safeDateTime(req.created_at)}</span>}
+            {req.is_urgent && <span className="text-rose-700 bg-rose-50 px-1.5 py-0.5 rounded font-bold border border-rose-200 text-[10px]">ACİL</span>}
           </div>
-        )}
-        
-        <span className="text-[11px] text-neutral-500 block pt-1">👤 {cleanContact(req.contact_value)} | 📍 {extractAddress(req.location)}</span>
-      </div>
-
-      <div className="flex items-center gap-2 shrink-0 self-end sm:self-center mt-3 sm:mt-0 relative">
-        <div className="relative">
-          <button 
-            onClick={(e) => { e.stopPropagation(); setIsAddingTag(!isAddingTag); }} 
-            className="px-3 py-2 bg-white border border-neutral-200 text-neutral-700 hover:text-blue-700 hover:border-blue-300 rounded-xl text-xs font-semibold shadow-xs transition flex items-center gap-1.5 cursor-pointer"
-          >
-            <Tag size={13} />
-            <span>Tag Ekle</span>
-            <ChevronDown size={13} className={`transition-transform ${isAddingTag ? 'rotate-180' : ''}`} />
-          </button>
-
-          {isAddingTag && (
-            <div className="absolute top-full right-0 mt-2 w-56 bg-white border border-neutral-200 rounded-xl shadow-xl z-50 p-2 flex flex-col gap-2 animate-in fade-in zoom-in-95 duration-200">
-              <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
-                {safeArray(availableTags).map(t => {
-                  const tagStr = String(t.tag_name || t.name || t).replace('#', '');
-                  const isSelected = localTags.includes(tagStr);
-                  return (
-                    <label key={t.id || tagStr} className="flex items-center gap-2 p-2 hover:bg-blue-50/50 rounded-lg cursor-pointer text-[11px] font-bold text-neutral-700 transition">
-                      <input 
-                        type="checkbox" 
-                        checked={isSelected}
-                        onChange={() => handleToggleTag(tagStr)}
-                        className="w-3.5 h-3.5 text-blue-600 rounded cursor-pointer"
-                        disabled={loadingId === tagStr}
-                      />
-                      <span className="flex-1">#{tagStr}</span>
-                      {loadingId === tagStr && <Loader2 size={10} className="animate-spin text-blue-500" />}
-                    </label>
-                  );
-                })}
-                {safeArray(availableTags).length === 0 && <div className="text-[10px] text-neutral-400 p-1 font-medium">Sistemde hazır etiket yok. Yeni yazarak ekleyebilirsiniz.</div>}
-              </div>
-              
-              <div className="border-t border-neutral-100 pt-2 flex items-center gap-1.5">
-                <input 
-                  type="text" 
-                  value={newTagText} 
-                  onChange={(e) => setNewTagText(e.target.value)} 
-                  onKeyDown={(e) => e.key === 'Enter' && handleAddNew()}
-                  placeholder="Yeni etiket yaz & ekle..." 
-                  className="w-full p-1.5 text-[11px] font-bold rounded border border-neutral-200 outline-none focus:border-neutral-900 bg-neutral-50"
-                />
-                <button disabled={loadingId === 'NEW' || !newTagText.trim()} onClick={handleAddNew} className="p-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded cursor-pointer disabled:opacity-50 transition shadow-xs">
-                  {loadingId === 'NEW' ? <Loader2 size={13} className="animate-spin" /> : <Plus size={13} />}
-                </button>
-              </div>
+          <p className="font-semibold text-neutral-950 text-sm mt-1">"{req.raw_text}"</p>
+          
+          {/* Talepteki Çerçeveli Etiketleri Göster */}
+          {localTags.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 mt-2">
+              {localTags.map((t, idx) => (
+                <span key={idx} className="group px-2 py-0.5 bg-blue-50 text-blue-700 border border-blue-200/80 rounded-md text-[9px] font-mono font-bold flex items-center gap-1 shadow-2xs transition-colors hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200">
+                  <Tag size={9} className="text-blue-500 group-hover:text-rose-500 transition-colors" />
+                  #{t}
+                  <button 
+                    onClick={(e) => { e.stopPropagation(); handleToggleTag(t); }} 
+                    className="p-0.5 ml-0.5 hover:bg-rose-200/50 rounded-full transition-colors opacity-50 group-hover:opacity-100 cursor-pointer"
+                    title="Etiketi Sil"
+                  >
+                    <X size={10} />
+                  </button>
+                </span>
+              ))}
             </div>
           )}
+          
+          <span className="text-[11px] text-neutral-500 block pt-1">👤 {cleanContact(req.contact_value)} | 📍 {extractAddress(req.location)}</span>
         </div>
 
-        <button onClick={() => onAssign(req)} className="px-3.5 py-2 bg-neutral-950 text-white rounded-xl text-xs font-semibold shadow-sm transition hover:bg-neutral-800 shrink-0 cursor-pointer">Sağlayıcı Seç & Ata</button>
+        <div className="flex items-center gap-2 shrink-0 self-end sm:self-center mt-3 sm:mt-0 relative">
+          <div className="relative">
+            <button 
+              onClick={(e) => { e.stopPropagation(); setIsAddingTag(!isAddingTag); }} 
+              className="px-3 py-2 bg-white border border-neutral-200 text-neutral-700 hover:text-blue-700 hover:border-blue-300 rounded-xl text-xs font-semibold shadow-xs transition flex items-center gap-1.5 cursor-pointer"
+            >
+              <Tag size={13} />
+              <span>Tag Ekle</span>
+              <ChevronDown size={13} className={`transition-transform ${isAddingTag ? 'rotate-180' : ''}`} />
+            </button>
+
+            {isAddingTag && (
+              <div className="absolute top-full right-0 mt-2 w-56 bg-white border border-neutral-200 rounded-xl shadow-xl z-50 p-2 flex flex-col gap-2 animate-in fade-in zoom-in-95 duration-200">
+                <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
+                  {safeArray(availableTags).map(t => {
+                    const tagStr = String(t.tag_name || t.name || t).replace('#', '');
+                    const isSelected = localTags.includes(tagStr);
+                    return (
+                      <label key={t.id || tagStr} className="flex items-center gap-2 p-2 hover:bg-blue-50/50 rounded-lg cursor-pointer text-[11px] font-bold text-neutral-700 transition">
+                        <input 
+                          type="checkbox" 
+                          checked={isSelected}
+                          onChange={() => handleToggleTag(tagStr)}
+                          className="w-3.5 h-3.5 text-blue-600 rounded cursor-pointer"
+                          disabled={loadingId === tagStr}
+                        />
+                        <span className="flex-1">#{tagStr}</span>
+                        {loadingId === tagStr && <Loader2 size={10} className="animate-spin text-blue-500" />}
+                      </label>
+                    );
+                  })}
+                  {safeArray(availableTags).length === 0 && <div className="text-[10px] text-neutral-400 p-1 font-medium">Sistemde hazır etiket yok. Yeni yazarak ekleyebilirsiniz.</div>}
+                </div>
+                
+                <div className="border-t border-neutral-100 pt-2 flex items-center gap-1.5">
+                  <input 
+                    type="text" 
+                    value={newTagText} 
+                    onChange={(e) => setNewTagText(e.target.value)} 
+                    onKeyDown={(e) => e.key === 'Enter' && handleAddNew()}
+                    placeholder="Yeni etiket yaz & ekle..." 
+                    className="w-full p-1.5 text-[11px] font-bold rounded border border-neutral-200 outline-none focus:border-neutral-900 bg-neutral-50"
+                  />
+                  <button disabled={loadingId === 'NEW' || !newTagText.trim()} onClick={handleAddNew} className="p-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded cursor-pointer disabled:opacity-50 transition shadow-xs">
+                    {loadingId === 'NEW' ? <Loader2 size={13} className="animate-spin" /> : <Plus size={13} />}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <button onClick={() => onAssign(req)} className="px-3.5 py-2 bg-neutral-950 text-white rounded-xl text-xs font-semibold shadow-sm transition hover:bg-neutral-800 shrink-0 cursor-pointer">Sağlayıcı Seç & Ata</button>
+        </div>
       </div>
+
+      <WozAgentSearch req={req} activeTags={localTags} />
     </div>
-    <WozAgentSearch req={req} />
   );
 });
 
@@ -794,7 +772,12 @@ export default function AdminDashboard() {
   return (
     <div className="w-full max-w-[100%] mx-auto px-6 py-8 flex-1 flex flex-col justify-start space-y-4">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b pb-4">
-        <h2 className="text-2xl font-bold text-neutral-950">Sistem Yönetim Paneli</h2>
+        <div className="flex items-center gap-2.5">
+          <h2 className="text-2xl font-bold text-neutral-950">Sistem Yönetim Paneli</h2>
+          <span className="px-2 py-0.5 text-[11px] font-mono font-bold bg-blue-50 text-blue-900 border border-blue-200 rounded-md">
+            {APP_VERSION}
+          </span>
+        </div>
         
         {/* Üst Sekmeler / Menü Çubuğu */}
         <div className="flex flex-wrap items-center gap-1.5 bg-neutral-100 p-1.5 rounded-xl border text-xs font-semibold">
@@ -899,7 +882,6 @@ export default function AdminDashboard() {
           </div>
           
           <div className="max-h-[550px] overflow-y-auto">
-            {/* Eğer etiket yoksa ve yeni sekme açılmışsa spinner dönsün */}
             {(!rawTags && tags.length === 0) && <div className="flex justify-center p-4"><Loader2 className="animate-spin text-neutral-400" size={20} /></div>}
             
             <table className="w-full text-left text-xs table-auto">
