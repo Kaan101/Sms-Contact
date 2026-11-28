@@ -14,6 +14,9 @@ if (typeof startCronJobs === 'function') {
   startCronJobs(); // Sunucu kalktığında botu da çalıştır
 }
 
+const agentRoutes = require('./routes/agentRoutes');
+app.use('/api/agent', agentRoutes);
+
 // Middleware
 app.use(cors());
 app.use(express.json());
@@ -81,12 +84,12 @@ const startServer = async () => {
     `);
     // --- GÜVENLİ MIGRATION BİTİŞİ ---
 
-    if (process.env.NODE_ENV === 'development' || process.env.INIT_DB === 'true') {
-        console.log('Tablo oluşturma/güncelleme (initDb) başlatılıyor...');
-        await initDatabase();
-    } else {
-        console.log('Production ortamı: initDb (Tablo sıfırlama) atlandı.');
-    }
+ //   if (process.env.NODE_ENV === 'development' || process.env.INIT_DB === 'true') {
+    //      console.log('Tablo oluşturma/güncelleme (initDb) başlatılıyor...');
+    //     await initDatabase();
+    //  } else {
+    //      console.log('Production ortamı: initDb (Tablo sıfırlama) atlandı.');
+     // }
 
     // 🚀 Railway / Docker için '0.0.0.0' eklenerek SIGTERM / Port sorunu kökten çözüldü
     app.listen(PORT, '0.0.0.0', () => {

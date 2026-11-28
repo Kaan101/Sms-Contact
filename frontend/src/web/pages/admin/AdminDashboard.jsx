@@ -156,6 +156,134 @@ const MatchedRequestRow = React.memo(({ req, onDelete, localSettings }) => {
   );
 });
 
+function WozAgentSearch({ req }) {
+  const [results, setResults] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+  const [isOpen, setIsOpen] = useState(false);
+
+  const handleAgentSearch = async () => {
+    setLoading(true);
+    setError(null);
+    setIsOpen(true);
+
+    try {
+      const payload = {
+        keywords: req.raw_text || req.keywords || '',
+        location: req.location || '',
+        tags: req.tags || req.ai_tags || []
+      };
+
+      const response = await fetch(`${API_BASE}/agent/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      if (!response.ok) {
+        throw new Error(`API Hatası (${response.status})`);
+      }
+
+      const data = await response.json();
+      setResults(Array.isArray(data.results) ? data.results.slice(0, 4) : []);
+    } catch (err) {
+      setError(err.message || 'Ajan araması başarısız oldu.');
+      setResults([]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div style={{ marginTop: '12px', paddingTop: '10px', borderTop: '1px solid #e2e8f0' }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+        <button
+          type="button"
+          onClick={handleAgentSearch}
+          disabled={loading}
+          style={{
+            backgroundColor: '#1e3a8a',
+            color: '#ffffff',
+            border: 'none',
+            borderRadius: '6px',
+            padding: '6px 12px',
+            fontSize: '12px',
+            fontWeight: 600,
+            cursor: loading ? 'not-allowed' : 'pointer'
+          }}
+        >
+          {loading ? 'Ajan Arıyor...' : 'Ajan ile 4 Aday Bul'}
+        </button>
+
+        {isOpen && (
+          <button
+            type="button"
+            onClick={() => setIsOpen(false)}
+            style={{
+              background: 'transparent',
+              border: 'none',
+              color: '#64748b',
+              fontSize: '12px',
+              cursor: 'pointer'
+            }}
+          >
+            Listeyi Gizle
+          </button>
+        )}
+      </div>
+
+      {isOpen && (
+        <div
+          style={{
+            marginTop: '10px',
+            backgroundColor: '#f8fafc',
+            border: '1px solid #cbd5e1',
+            borderRadius: '8px',
+            padding: '10px'
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px', fontSize: '11px', color: '#475569' }}>
+            <strong>Ajan Önerileri (Salt Okunur)</strong>
+            <span>TEST / MOCK (4 Kayıt)</span>
+          </div>
+
+          {error && (
+            <div style={{ color: '#b91c1c', fontSize: '12px' }}>{error}</div>
+          )}
+
+          {!loading && !error && results.length > 0 && (
+            <div style={{ display: 'grid', gap: '6px' }}>
+              {results.map((item, idx) => (
+                <div
+                  key={`${req.id}-agent-${idx}`}
+                  style={{
+                    backgroundColor: '#ffffff',
+                    border: '1px solid #e2e8f0',
+                    borderRadius: '6px',
+                    padding: '8px 10px',
+                    fontSize: '12px',
+                    color: '#0f172a'
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600 }}>
+                    <span>{idx + 1}. {item.name}</span>
+                    <span style={{ color: '#1e40af' }}>{item.phone}</span>
+                  </div>
+                  <div style={{ fontSize: '11px', color: '#475569', marginTop: '2px' }}>
+                    {item.location} • Etiket: {item.matchedTag}
+                  </div>
+                  <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>
+                    {item.reason}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 // ⭐ ÇOKLU SEÇMELİ VE "ANINDA GÜNCELLENEN" TAG DROPDOWN İÇEREN WOZ KARTI ⭐
 const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTags }) => {
@@ -294,6 +422,7 @@ const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTag
         <button onClick={() => onAssign(req)} className="px-3.5 py-2 bg-neutral-950 text-white rounded-xl text-xs font-semibold shadow-sm transition hover:bg-neutral-800 shrink-0 cursor-pointer">Sağlayıcı Seç & Ata</button>
       </div>
     </div>
+    <WozAgentSearch req={req} />
   );
 });
 

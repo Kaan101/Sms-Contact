@@ -324,4 +324,6 @@ const initDatabase = async () => {
   }
 };
 
-module.exports = { initDatabase, pool };
+//module.exports = { initDatabase, pool };
+
+module.exports = initDatabase;
