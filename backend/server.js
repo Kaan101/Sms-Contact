@@ -4,28 +4,24 @@ const cors = require('cors');
 const { pool, testDbConnection } = require('./config/db');
 const initDatabase = require('./config/initDb');
 const apiRoutes = require('./routes/apiRoutes');
+const agentRoutes = require('./routes/agentRoutes');
+const { startCronJobs } = require('./services/cronJob');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
 
 // Bot/Cron servisleri varsa başlat
-const { startCronJobs } = require('./services/cronJob');
 if (typeof startCronJobs === 'function') {
   startCronJobs(); // Sunucu kalktığında botu da çalıştır
 }
 
-app.use(cors());
-app.use(express.json());
-
-const agentRoutes = require('./routes/agentRoutes');
-app.use('/api/agent', agentRoutes);
-
-// Middleware
+// Middleware (Tüm rotalardan önce ve tek seferde)
 app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Rotaları '/api' önekiyle bağla
+// Rotalar
+app.use('/api/agent', agentRoutes);
 app.use('/api', apiRoutes);
 
 // Sağlık kontrolü
@@ -33,19 +29,11 @@ app.get('/', (req, res) => {
   res.send('Sms-Contact API çalışıyor.');
 });
 
-// 1. ÖNCE middleware'ler gelmeli
-app.use(cors());
-app.use(express.json());
-
-// 2. SONRA tüm route'lar (diğerleri /api ile başlıyorsa /api/agent kullan)
-const agentRoutes = require('./routes/agentRoutes');
-app.use('/api/agent', agentRoutes);
-
 // Sunucuyu başlat ve DB tablolarını senkronize et
 const startServer = async () => {
   try {
     await testDbConnection();
-    
+
     // --- GÜVENLİ MIGRATION BAŞLANGICI ---
     try {
       await pool.query(`
@@ -95,12 +83,12 @@ const startServer = async () => {
     `);
     // --- GÜVENLİ MIGRATION BİTİŞİ ---
 
- //   if (process.env.NODE_ENV === 'development' || process.env.INIT_DB === 'true') {
-    //      console.log('Tablo oluşturma/güncelleme (initDb) başlatılıyor...');
-    //     await initDatabase();
-    //  } else {
-    //      console.log('Production ortamı: initDb (Tablo sıfırlama) atlandı.');
-     // }
+    // if (process.env.NODE_ENV === 'development' || process.env.INIT_DB === 'true') {
+    //   console.log('Tablo oluşturma/güncelleme (initDb) başlatılıyor...');
+    //   await initDatabase();
+    // } else {
+    //   console.log('Production ortamı: initDb (Tablo sıfırlama) atlandı.');
+    // }
 
     // 🚀 Railway / Docker için '0.0.0.0' eklenerek SIGTERM / Port sorunu kökten çözüldü
     app.listen(PORT, '0.0.0.0', () => {
