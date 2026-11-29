@@ -7,7 +7,8 @@ import {
   Download, Upload, Layers, FileCheck2, FolderKanban, Settings, 
   Plus, Search, Trash2, Clock, ExternalLink, ArrowUp, ArrowDown, 
   ArrowUpDown, X, ChevronUp, ChevronDown, Loader2, Timer,
-  FileText, Bell, Filter, Activity, Briefcase, Tag, Star, Check
+  FileText, Bell, Filter, Activity, Briefcase, Tag, Star, Check,
+  Key, Eye, EyeOff
 } from 'lucide-react';
 import { useAuth } from '../../../core/context/AuthContext';
 import { safeArray, safeString, safeLower, getKeywordMetrics, extractAddress, cleanContact, safeDateTime, safeDate } from '../../../core/utils/helpers';
@@ -15,9 +16,75 @@ import { safeArray, safeString, safeLower, getKeywordMetrics, extractAddress, cl
 import ProviderDashboardAkanTalep from './ProviderDashboard_AkanTalep';
 import TrackerDashboardAkanTalep from './TrackerDashboard_AkanTalep';
 
-const APP_VERSION = 'v1.1.0';
+const APP_VERSION = 'v1.2.0';
+const AI_KEY_STORAGE = 'mobool_ai_api_key';
 const MAX_KEYWORD_CHARS = 1000;
 const MAX_KEYWORD_COUNT = 50;
+
+function detectAiProvider(rawKey) {
+  const key = String(rawKey || '').trim();
+  if (!key) {
+    return {
+      id: 'mock',
+      label: 'Test / Mock Modu',
+      model: 'mock-v1',
+      badgeClass: 'bg-neutral-100 text-neutral-600 border-neutral-200',
+      valid: true
+    };
+  }
+  if (key.startsWith('AIza')) {
+    return {
+      id: 'gemini',
+      label: 'Google Gemini (Web Arama)',
+      model: 'gemini-2.5-flash',
+      badgeClass: 'bg-blue-50 text-blue-800 border-blue-200',
+      valid: true
+    };
+  }
+  if (key.startsWith('sk-ant-')) {
+    return {
+      id: 'anthropic',
+      label: 'Anthropic Claude',
+      model: 'claude-sonnet-5-5',
+      badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
+      valid: true
+    };
+  }
+  if (key.startsWith('sk-or-')) {
+    return {
+      id: 'openrouter',
+      label: 'OpenRouter',
+      model: 'google/gemini-2.5-flash',
+      badgeClass: 'bg-purple-50 text-purple-800 border-purple-200',
+      valid: true
+    };
+  }
+  if (key.startsWith('sk-')) {
+    return {
+      id: 'openai',
+      label: 'OpenAI (Web Arama)',
+      model: 'gpt-5-mini',
+      badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+      valid: true
+    };
+  }
+  if (key.startsWith('gsk_')) {
+    return {
+      id: 'groq',
+      label: 'Groq (Llama 3.3)',
+      model: 'llama-3.3-70b-versatile',
+      badgeClass: 'bg-orange-50 text-orange-800 border-orange-200',
+      valid: true
+    };
+  }
+  return {
+    id: 'unknown',
+    label: 'Tanınmayan Key Formatı',
+    model: '-',
+    badgeClass: 'bg-rose-50 text-rose-700 border-rose-200',
+    valid: false
+  };
+}
 
 // Hataları sessizce yutarak uygulamanın çökmesini veya sonsuz dönmesini engelleyen fetcher
 const fetcher = async (url) => {
@@ -25,7 +92,6 @@ const fetcher = async (url) => {
     const res = await axios.get(url);
     return res.data;
   } catch (err) {
-    // API adresi henüz hazır değilse bileşenleri bozmamak için boş veri dönüyoruz.
     console.warn(`[SWR Fetcher Hatası]: ${url} adresinden veri çekilemedi.`, err);
     return {}; 
   }
@@ -157,10 +223,11 @@ const MatchedRequestRow = React.memo(({ req, onDelete, localSettings }) => {
   );
 });
 
-// SALT OKUNUR 4'LÜ AJAN ARAMA BİLEŞENİ (İZOLASYONLU)
-function WozAgentSearch({ req, activeTags }) {
+// SALT OKUNUR 4'LÜ AJAN ARAMA BİLEŞENİ (OTOMATİK MODEL ALGILAMALI)
+function WozAgentSearch({ req, activeTags, aiApiKey }) {
   const { API_BASE } = useAuth();
   const [results, setResults] = useState([]);
+  const [meta, setMeta] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [isOpen, setIsOpen] = useState(false);
@@ -182,13 +249,24 @@ function WozAgentSearch({ req, activeTags }) {
         tags: tagsToSend
       };
 
-      const res = await axios.post(`${API_BASE}/agent/search`, payload);
+      const headers = {};
+      if (aiApiKey && aiApiKey.trim()) {
+        headers['x-ai-api-key'] = aiApiKey.trim();
+      }
+
+      const res = await axios.post(`${API_BASE}/agent/search`, payload, { headers });
       const data = res.data || {};
       setResults(Array.isArray(data.results) ? data.results.slice(0, 4) : []);
+      setMeta({
+        mode: data.mode || 'mock',
+        providerLabel: data.providerLabel || 'Test / Mock Modu',
+        model: data.model || 'mock-v1'
+      });
     } catch (err) {
       const msg = err.response?.data?.error || err.message || 'Ajan araması başarısız oldu.';
       setError(msg);
       setResults([]);
+      setMeta(null);
     } finally {
       setLoading(false);
     }
@@ -220,10 +298,10 @@ function WozAgentSearch({ req, activeTags }) {
 
       {isOpen && (
         <div className="mt-2.5 bg-white border border-neutral-200 rounded-xl p-3">
-          <div className="flex items-center justify-between mb-2 text-[10px] font-mono text-neutral-500">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2 text-[10px] font-mono text-neutral-500">
             <strong className="text-neutral-800">Ajan Önerileri (Salt Okunur)</strong>
-            <span className="px-1.5 py-0.5 bg-blue-50 text-blue-700 border border-blue-200 rounded font-bold">
-              TEST / MOCK (4 Kayıt)
+            <span className={`px-1.5 py-0.5 rounded font-bold border ${meta?.mode === 'live' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-blue-50 text-blue-700 border-blue-200'}`}>
+              {meta ? `${meta.providerLabel} • ${meta.model}` : 'Aranıyor...'}
             </span>
           </div>
 
@@ -261,7 +339,7 @@ function WozAgentSearch({ req, activeTags }) {
 }
 
 // ⭐ ÇOKLU SEÇMELİ VE "ANINDA GÜNCELLENEN" TAG DROPDOWN İÇEREN WOZ KARTI ⭐
-const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTags }) => {
+const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTags, aiApiKey }) => {
   const [isAddingTag, setIsAddingTag] = useState(false);
   const [newTagText, setNewTagText] = useState('');
   const [loadingId, setLoadingId] = useState(null);
@@ -322,7 +400,6 @@ const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTag
           </div>
           <p className="font-semibold text-neutral-950 text-sm mt-1">"{req.raw_text}"</p>
           
-          {/* Talepteki Çerçeveli Etiketleri Göster */}
           {localTags.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 mt-2">
               {localTags.map((t, idx) => (
@@ -399,7 +476,7 @@ const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTag
         </div>
       </div>
 
-      <WozAgentSearch req={req} activeTags={localTags} />
+      <WozAgentSearch req={req} activeTags={localTags} aiApiKey={aiApiKey} />
     </div>
   );
 });
@@ -433,6 +510,42 @@ const SmsLogCard = React.memo(({ log }) => (
 export default function AdminDashboard() {
   const { API_BASE } = useAuth();
   const [adminTab, setAdminTab] = useState('WOZ'); 
+
+  // Ön yüzden tanımlanan AI API Key (localStorage tabanlı, DB'ye yazmaz)
+  const [aiApiKey, setAiApiKey] = useState(() => {
+    try { return localStorage.getItem(AI_KEY_STORAGE) || ''; } catch { return ''; }
+  });
+  const [aiKeyDraft, setAiKeyDraft] = useState(() => {
+    try { return localStorage.getItem(AI_KEY_STORAGE) || ''; } catch { return ''; }
+  });
+  const [showAiKey, setShowAiKey] = useState(false);
+
+  const activeAiProvider = useMemo(() => detectAiProvider(aiApiKey), [aiApiKey]);
+  const draftAiProvider = useMemo(() => detectAiProvider(aiKeyDraft), [aiKeyDraft]);
+
+  const handleSaveAiKey = () => {
+    const trimmed = aiKeyDraft.trim();
+    const check = detectAiProvider(trimmed);
+    if (!check.valid) {
+      alert('Tanınmayan API key formatı. Geçerli önekler: AIza... (Gemini), sk-... (OpenAI), sk-ant-... (Claude), sk-or-... (OpenRouter), gsk_... (Groq)');
+      return;
+    }
+    try {
+      if (trimmed) {
+        localStorage.setItem(AI_KEY_STORAGE, trimmed);
+      } else {
+        localStorage.removeItem(AI_KEY_STORAGE);
+      }
+    } catch {}
+    setAiApiKey(trimmed);
+    alert(trimmed ? `API anahtarı kaydedildi. Algılanan motor: ${check.label} (${check.model})` : 'API anahtarı temizlendi. Ajan Mock moda döndü.');
+  };
+
+  const handleClearAiKey = () => {
+    try { localStorage.removeItem(AI_KEY_STORAGE); } catch {}
+    setAiApiKey('');
+    setAiKeyDraft('');
+  };
   
   const { data: rawPendingRequests, mutate: mutatePending } = useSWR(`${API_BASE}/requests/pending`, fetcher, { refreshInterval: adminTab === 'WOZ' ? 5000 : 0 });
   const { data: rawProviders, mutate: mutateProviders } = useSWR(`${API_BASE}/providers`, fetcher, { refreshInterval: adminTab === 'PROVIDERS' ? 30000 : 0 });
@@ -441,11 +554,8 @@ export default function AdminDashboard() {
   const { data: rawSettings, mutate: mutateSettings } = useSWR(`${API_BASE}/settings`, fetcher, { refreshInterval: adminTab === 'SETTINGS' ? 60000 : 0 });
   const { data: rawFeatures, mutate: mutateFeatures } = useSWR(`${API_BASE}/features`, fetcher);
   const { data: rawTests, mutate: mutateTests } = useSWR(`${API_BASE}/tests`, fetcher);
-  
-  // ⭐ TAGS HER ZAMAN ÇEKİLMELİ Kİ WOZ KARTINDAKİ DROPDOWN DOLU GELSİN
   const { data: rawTags, mutate: mutateTags } = useSWR(`${API_BASE}/tags`, fetcher);
 
-  // Güvenli okumalar. Eğer veri çekilememişse boş dizi olarak yansıt.
   const pendingRequests = safeArray(rawPendingRequests?.requests || rawPendingRequests);
   const providers = safeArray(rawProviders?.providers || rawProviders);
   const matchedRequests = safeArray(rawMatchedRequests?.requests || rawMatchedRequests);
@@ -554,7 +664,6 @@ export default function AdminDashboard() {
     return safeLower(t.tag_name).includes(q) || safeArray(t.keywords).some(k => safeLower(k).includes(q));
   }), [tags, searchTagText]);
 
-
   const handleDeleteRequest = useCallback(async (requestId) => { 
     if (!window.confirm('Bu talebi silmek istediğinize emin misiniz?')) return; 
     try { await axios.delete(`${API_BASE}/requests/${Number(requestId)}`); await mutateMatched(); } catch {} 
@@ -588,7 +697,6 @@ export default function AdminDashboard() {
     setWozAssignModalReq(req); setWozProviderSearch('');
   }, []);
 
-  // Tag Ekle (Woz) - Hata alsa da devam et (Backend hazır olana kadar)
   const handleAddTagToWozRequest = useCallback(async (requestId, newTag, addToGlobalList = false) => {
     try {
       if (addToGlobalList) {
@@ -606,7 +714,6 @@ export default function AdminDashboard() {
     }
   }, [API_BASE, mutatePending, mutateTags]);
 
-  // Tag Çıkar (Woz) - Hata alsa da devam et (Backend hazır olana kadar)
   const handleRemoveTagFromWozRequest = useCallback(async (requestId, tagToRemove) => {
     try {
       await axios.delete(`${API_BASE}/requests/${requestId}/tags/${encodeURIComponent(tagToRemove)}`).catch(() => {});
@@ -946,7 +1053,20 @@ export default function AdminDashboard() {
 
       {adminTab === 'WOZ' && (
         <div className="space-y-3">
-          <div className="flex justify-end">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className={`px-2.5 py-1 rounded-lg border font-mono text-[11px] font-bold flex items-center gap-1.5 ${activeAiProvider.badgeClass}`}>
+                <Key size={12} />
+                <span>Ajan Motoru: {activeAiProvider.label} ({activeAiProvider.model})</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setAdminTab('SETTINGS')}
+                className="px-2.5 py-1 bg-white border border-neutral-200 hover:border-blue-300 text-blue-900 rounded-lg text-[11px] font-semibold transition cursor-pointer"
+              >
+                API Key Ayarla
+              </button>
+            </div>
             <button type="button" onClick={() => { setEditingProviderId(null); setModalFormData({ name: '', phone: '', email: '', serviceKeywords: '', communicationChannels: ['PHONE', 'SMS', 'EMAIL', 'WHATSAPP'], priorityScore: 100 }); setIsModalOpen(true); }} className="px-3.5 py-1.5 bg-neutral-950 text-white text-xs font-semibold rounded-lg flex items-center space-x-1.5 shadow-sm transition hover:bg-neutral-800">
               <Plus size={13} /><span>Yeni Sağlayıcı Ekle</span>
             </button>
@@ -963,7 +1083,8 @@ export default function AdminDashboard() {
                   onAssign={handleWozAssignClick} 
                   onAddTag={handleAddTagToWozRequest} 
                   onRemoveTag={handleRemoveTagFromWozRequest} 
-                  availableTags={tags} 
+                  availableTags={tags}
+                  aiApiKey={aiApiKey}
                 />
               ))
             )}
@@ -1333,6 +1454,65 @@ export default function AdminDashboard() {
 
       {adminTab === 'SETTINGS' && (
         <div className="space-y-4">
+          {/* YAPAY ZEKA AJAN API ANAHTARI KARTI */}
+          <div className="bg-white p-5 rounded-2xl border shadow-sm space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center space-x-2">
+                <Key className="text-blue-900" size={18} />
+                <h3 className="font-bold text-neutral-950">Yapay Zeka Ajan API Anahtarı (Otomatik Model Algılama)</h3>
+              </div>
+              <span className={`px-2.5 py-1 rounded-lg border font-mono text-[11px] font-bold ${draftAiProvider.badgeClass}`}>
+                Algılanan: {draftAiProvider.label} • {draftAiProvider.model}
+              </span>
+            </div>
+
+            <p className="text-xs text-neutral-600">
+              API anahtarını yapıştırın; sistem önekine bakarak sağlayıcıyı ve modeli kendisi seçer. Anahtar yalnızca bu tarayıcıda saklanır, veritabanına yazılmaz. Boş bırakıldığında ajan Mock modunda çalışır.
+            </p>
+
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+              <div className="relative flex-1">
+                <input
+                  type={showAiKey ? 'text' : 'password'}
+                  value={aiKeyDraft}
+                  onChange={(e) => setAiKeyDraft(e.target.value)}
+                  placeholder="AIza... (Gemini), sk-... (OpenAI), sk-ant-... (Claude), sk-or-... veya gsk_..."
+                  className="w-full pl-3 pr-10 py-2.5 text-xs font-mono rounded-xl border border-neutral-200 focus:border-blue-900 outline-none bg-neutral-50"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowAiKey((prev) => !prev)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-neutral-700 cursor-pointer"
+                  title={showAiKey ? 'Gizle' : 'Göster'}
+                >
+                  {showAiKey ? <EyeOff size={15} /> : <Eye size={15} />}
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleSaveAiKey}
+                className="px-4 py-2.5 bg-blue-900 hover:bg-blue-800 text-white rounded-xl text-xs font-bold shadow-xs transition cursor-pointer shrink-0"
+              >
+                Anahtarı Kaydet
+              </button>
+
+              {aiApiKey && (
+                <button
+                  type="button"
+                  onClick={handleClearAiKey}
+                  className="px-3.5 py-2.5 bg-white border border-rose-200 text-rose-600 hover:bg-rose-50 rounded-xl text-xs font-semibold transition cursor-pointer shrink-0"
+                >
+                  Temizle (Mock)
+                </button>
+              )}
+            </div>
+
+            <div className="text-[11px] text-neutral-500 font-mono bg-neutral-50 border border-neutral-200/80 rounded-lg px-3 py-2">
+              Desteklenen önekler: <strong>AIza</strong> → Gemini 2.5 Flash (Web Arama) | <strong>sk-</strong> → OpenAI GPT-5 Mini (Web Arama) | <strong>sk-ant-</strong> → Claude Sonnet 5.5 | <strong>sk-or-</strong> → OpenRouter | <strong>gsk_</strong> → Groq
+            </div>
+          </div>
+
           <div className="bg-white p-5 rounded-2xl border shadow-sm">
             <div className="flex items-center space-x-2 mb-4">
               <Settings className="text-neutral-700" size={18} />

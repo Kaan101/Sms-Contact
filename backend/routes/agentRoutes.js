@@ -3,23 +3,25 @@ const express = require('express');
 const router = express.Router();
 const { searchProvidersByRequest } = require('../services/agentSearchService');
 
-// Salt okunur: DB'ye hiçbir şey yazmaz, doğrudan 4 aday döner
+// Salt okunur: DB'ye hiçbir şey yazmaz, API key'e göre modeli algılayıp 4 aday döner
 router.post('/search', async (req, res) => {
   try {
-    const { keywords = '', location = '', tags = [] } = req.body || {};
+    const { keywords = '', location = '', tags = [], apiKey: bodyKey = '' } = req.body || {};
+    const headerKey = req.headers['x-ai-api-key'] || '';
+    const apiKey = String(headerKey || bodyKey || '').trim();
 
     const data = await searchProvidersByRequest({
       keywords,
       location,
-      tags
+      tags,
+      apiKey
     });
 
     return res.status(200).json(data);
   } catch (error) {
     console.error('[AGENT SEARCH ERROR]:', error.message);
     return res.status(500).json({
-      error: 'Ajan araması sırasında hata oluştu.',
-      details: error.message
+      error: error.message || 'Ajan araması sırasında hata oluştu.'
     });
   }
 });
