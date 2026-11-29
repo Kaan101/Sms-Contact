@@ -8,7 +8,7 @@ import {
   Plus, Search, Trash2, Clock, ExternalLink, ArrowUp, ArrowDown, 
   ArrowUpDown, X, ChevronUp, ChevronDown, Loader2, Timer,
   FileText, Bell, Filter, Activity, Briefcase, Tag, Star, Check,
-  Key, Eye, EyeOff
+  Key, Eye, EyeOff, Mail, MessageSquare, Edit3
 } from 'lucide-react';
 import { useAuth } from '../../../core/context/AuthContext';
 import { safeArray, safeString, safeLower, getKeywordMetrics, extractAddress, cleanContact, safeDateTime, safeDate } from '../../../core/utils/helpers';
@@ -16,10 +16,11 @@ import { safeArray, safeString, safeLower, getKeywordMetrics, extractAddress, cl
 import ProviderDashboardAkanTalep from './ProviderDashboard_AkanTalep';
 import TrackerDashboardAkanTalep from './TrackerDashboard_AkanTalep';
 
-const APP_VERSION = 'v1.3.1';
+const APP_VERSION = 'v1.4.0';
 const AI_KEY_STORAGE = 'mobool_ai_api_key';
 const MAX_KEYWORD_CHARS = 1000;
 const MAX_KEYWORD_COUNT = 50;
+
 
 // SWR 5sn yenilemelerinde aynı talep için tekrar API çağrısı yapılmasını ve rate-limit'i önleyen önbellek + seri kuyruk
 const autoTagCache = new Map();
@@ -233,7 +234,8 @@ const MatchedRequestRow = React.memo(({ req, onDelete, localSettings }) => {
 });
 
 // SALT OKUNUR 4'LÜ AJAN ARAMA BİLEŞENİ (OTOMATİK MODEL ALGILAMALI)
-function WozAgentSearch({ req, activeTags, aiApiKey }) {
+// 4'LÜ AJAN ARAMA + TELEFON/E-POSTA GÖSTERİMİ + SİMÜLASYON SMS/E-POSTA GÖNDERİMİ & SAĞLAYICI KAYDI
+function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess }) {
   const { API_BASE } = useAuth();
   const [results, setResults] = useState([]);
   const [meta, setMeta] = useState(null);
@@ -241,10 +243,25 @@ function WozAgentSearch({ req, activeTags, aiApiKey }) {
   const [error, setError] = useState(null);
   const [isOpen, setIsOpen] = useState(false);
 
+  // Her aday kartı için düzenlenebilir iletişim bilgisi, gönderim durumu ve hata takibi
+  const [drafts, setDrafts] = useState({});
+  const [editingIdx, setEditingIdx] = useState(null);
+  const [sendingKey, setSendingKey] = useState(null);
+  const [sentStatusByIdx, setSentStatusByIdx] = useState({});
+  const [cardErrorByIdx, setCardErrorByIdx] = useState({});
+
+  const buildDefaultMessage = (item) => {
+    const loc = extractAddress(req.location) || item.location || 'bölgeniz';
+    return `Merhaba ${item.name}, Mobool üzerinden ${loc} bölgesinde "${req.raw_text}" konulu yeni bir müşteri talebi (#REQ-${req.id}) bulunmaktadır. Uygunluğunuzu paylaşabilir misiniz?`;
+  };
+
   const handleAgentSearch = async () => {
     setLoading(true);
     setError(null);
     setIsOpen(true);
+    setEditingIdx(null);
+    setSentStatusByIdx({});
+    setCardErrorByIdx({});
 
     try {
       const cleanLocation = extractAddress(req.location) || safeString(req.location);
@@ -265,7 +282,19 @@ function WozAgentSearch({ req, activeTags, aiApiKey }) {
 
       const res = await axios.post(`${API_BASE}/agent/search`, payload, { headers });
       const data = res.data || {};
-      setResults(Array.isArray(data.results) ? data.results.slice(0, 4) : []);
+      const list = Array.isArray(data.results) ? data.results.slice(0, 4) : [];
+      setResults(list);
+
+      const nextDrafts = {};
+      list.forEach((item, idx) => {
+        nextDrafts[idx] = {
+          phone: item.phone || '',
+          email: item.email || '',
+          message: buildDefaultMessage(item)
+        };
+      });
+      setDrafts(nextDrafts);
+
       setMeta({
         mode: data.mode || 'mock',
         providerLabel: data.providerLabel || 'Test / Mock Modu',
@@ -278,6 +307,60 @@ function WozAgentSearch({ req, activeTags, aiApiKey }) {
       setMeta(null);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleSendOutreach = async (item, idx, channels) => {
+    const draft = drafts[idx] || {};
+    const actionKey = `${idx}-${channels.join('_')}`;
+    setSendingKey(actionKey);
+    setCardErrorByIdx((prev) => ({ ...prev, [idx]: null }));
+
+    try {
+      const cleanLocation = extractAddress(req.location) || safeString(req.location);
+      const tagsToSend = Array.isArray(activeTags) && activeTags.length > 0
+        ? activeTags
+        : safeArray(req.tags || req.ai_tags);
+
+      const res = await axios.post(`${API_BASE}/agent/outreach`, {
+        candidate: {
+          ...item,
+          phone: draft.phone ?? item.phone,
+          email: draft.email ?? item.email
+        },
+        request: {
+          id: req.id,
+          raw_text: req.raw_text,
+          location: cleanLocation,
+          tags: tagsToSend
+        },
+        channels,
+        customMessage: draft.message || buildDefaultMessage(item)
+      });
+
+      const data = res.data || {};
+      const sentChannels = (data.dispatches || []).map((d) => (d.channel === 'EMAIL' ? 'E-posta' : 'SMS'));
+
+      setSentStatusByIdx((prev) => ({
+        ...prev,
+        [idx]: {
+          providerId: data.provider?.id,
+          providerStatus: data.providerStatus,
+          sentChannels,
+          warnings: data.warnings || []
+        }
+      }));
+      setEditingIdx(null);
+
+      // Sağlayıcılar ve İşlem Log sekmelerini anında yenile
+      if (typeof onOutreachSuccess === 'function') {
+        onOutreachSuccess();
+      }
+    } catch (err) {
+      const msg = err.response?.data?.error || err.message || 'Mesaj gönderilemedi.';
+      setCardErrorByIdx((prev) => ({ ...prev, [idx]: msg }));
+    } finally {
+      setSendingKey(null);
     }
   };
 
@@ -308,7 +391,7 @@ function WozAgentSearch({ req, activeTags, aiApiKey }) {
       {isOpen && (
         <div className="mt-2.5 bg-white border border-neutral-200 rounded-xl p-3">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-2 text-[10px] font-mono text-neutral-500">
-            <strong className="text-neutral-800">Ajan Önerileri (Salt Okunur)</strong>
+            <strong className="text-neutral-800">Ajan Önerileri (Tıkla → SMS / E-posta Gönder & Sisteme Kaydet)</strong>
             <span className={`px-1.5 py-0.5 rounded font-bold border ${meta?.mode === 'live' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-blue-50 text-blue-700 border-blue-200'}`}>
               {meta ? `${meta.providerLabel} • ${meta.model}` : 'Aranıyor...'}
             </span>
@@ -321,24 +404,143 @@ function WozAgentSearch({ req, activeTags, aiApiKey }) {
           )}
 
           {!loading && !error && results.length > 0 && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-              {results.map((item, idx) => (
-                <div
-                  key={`${req.id}-agent-${idx}`}
-                  className="bg-neutral-50 border border-neutral-200 rounded-lg p-2.5 text-[11px] text-neutral-900"
-                >
-                  <div className="flex items-center justify-between gap-2 font-bold">
-                    <span className="truncate">{idx + 1}. {item.name}</span>
-                    <span className="text-blue-800 font-mono shrink-0">{item.phone}</span>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              {results.map((item, idx) => {
+                const draft = drafts[idx] || { phone: item.phone, email: item.email, message: buildDefaultMessage(item) };
+                const sentInfo = sentStatusByIdx[idx];
+                const cardErr = cardErrorByIdx[idx];
+                const isEditing = editingIdx === idx;
+                const isBusy = sendingKey && sendingKey.startsWith(`${idx}-`);
+
+                return (
+                  <div
+                    key={`${req.id}-agent-${idx}`}
+                    className={`rounded-xl p-3 text-[11px] text-neutral-900 border transition flex flex-col justify-between gap-2 ${
+                      sentInfo ? 'bg-emerald-50/40 border-emerald-200' : 'bg-neutral-50 border-neutral-200'
+                    }`}
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-start justify-between gap-2 font-bold">
+                        <span className="text-neutral-950">{idx + 1}. {item.name}</span>
+                        <span className="text-[9px] font-mono px-1.5 py-0.5 bg-white border border-neutral-200 rounded text-neutral-500 shrink-0">
+                          {item.source || 'AI'}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-col gap-0.5 text-[11px] font-mono pt-0.5">
+                        <span className="text-blue-900 font-semibold">
+                          📞 {draft.phone || 'Webden doğrulanmalı'}
+                        </span>
+                        <span className="text-neutral-700 truncate">
+                          ✉️ {draft.email || 'Webden doğrulanmalı'}
+                        </span>
+                      </div>
+
+                      <div className="text-[10px] text-neutral-600">
+                        📍 {item.location} • #{item.matchedTag}
+                      </div>
+                      <div className="text-[10px] text-neutral-500">
+                        {item.reason}
+                      </div>
+                    </div>
+
+                    {/* İletişim Bilgisi & Mesaj Düzenleme Alanı */}
+                    {isEditing && (
+                      <div className="bg-white border border-neutral-200 rounded-lg p-2 space-y-1.5">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                          <input
+                            type="text"
+                            value={draft.phone}
+                            onChange={(e) => setDrafts((prev) => ({ ...prev, [idx]: { ...draft, phone: e.target.value } }))}
+                            placeholder="Telefon (05xx ...)"
+                            className="px-2 py-1 text-[11px] font-mono border border-neutral-200 rounded outline-none focus:border-blue-900"
+                          />
+                          <input
+                            type="email"
+                            value={draft.email}
+                            onChange={(e) => setDrafts((prev) => ({ ...prev, [idx]: { ...draft, email: e.target.value } }))}
+                            placeholder="E-posta (info@...)"
+                            className="px-2 py-1 text-[11px] font-mono border border-neutral-200 rounded outline-none focus:border-blue-900"
+                          />
+                        </div>
+                        <textarea
+                          rows={2}
+                          value={draft.message}
+                          onChange={(e) => setDrafts((prev) => ({ ...prev, [idx]: { ...draft, message: e.target.value } }))}
+                          className="w-full px-2 py-1 text-[10px] border border-neutral-200 rounded outline-none focus:border-blue-900 resize-none bg-neutral-50"
+                        />
+                      </div>
+                    )}
+
+                    {/* Gönderim Başarı / Uyarı / Hata Bildirimleri */}
+                    {sentInfo && (
+                      <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg px-2 py-1.5 text-[10px] space-y-0.5">
+                        <div className="font-bold flex items-center gap-1">
+                          <Check size={11} />
+                          <span>
+                            {sentInfo.providerStatus === 'CREATED' ? `Sisteme kaydedildi (#${sentInfo.providerId})` : `Mevcut sağlayıcı güncellendi (#${sentInfo.providerId})`}
+                            {sentInfo.sentChannels.length > 0 ? ` • ${sentInfo.sentChannels.join(' + ')} gönderildi (Simülasyon)` : ''}
+                          </span>
+                        </div>
+                        {sentInfo.warnings.length > 0 && (
+                          <div className="text-amber-800">{sentInfo.warnings.join(' ')}</div>
+                        )}
+                      </div>
+                    )}
+
+                    {cardErr && (
+                      <div className="bg-rose-50 border border-rose-200 text-rose-700 rounded-lg px-2 py-1 text-[10px]">
+                        {cardErr}
+                      </div>
+                    )}
+
+                    {/* Tıklanabilir Aksiyon Butonları */}
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-neutral-200/80">
+                      <button
+                        type="button"
+                        disabled={Boolean(isBusy)}
+                        onClick={() => handleSendOutreach(item, idx, ['SMS', 'EMAIL'])}
+                        className="px-2.5 py-1 bg-blue-900 hover:bg-blue-800 disabled:opacity-50 text-white rounded-md text-[10px] font-bold transition flex items-center gap-1 cursor-pointer"
+                      >
+                        {sendingKey === `${idx}-SMS_EMAIL` ? <Loader2 size={10} className="animate-spin" /> : <MessageSquare size={10} />}
+                        <span>SMS + E-posta & Kaydet</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={Boolean(isBusy)}
+                        onClick={() => handleSendOutreach(item, idx, ['SMS'])}
+                        className="px-2 py-1 bg-white hover:bg-blue-50 text-blue-900 border border-blue-200 disabled:opacity-50 rounded-md text-[10px] font-semibold transition flex items-center gap-1 cursor-pointer"
+                        title="Simülasyon SMS gönder ve sağlayıcıyı kaydet"
+                      >
+                        {sendingKey === `${idx}-SMS` ? <Loader2 size={10} className="animate-spin" /> : <MessageSquare size={10} />}
+                        <span>SMS</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={Boolean(isBusy)}
+                        onClick={() => handleSendOutreach(item, idx, ['EMAIL'])}
+                        className="px-2 py-1 bg-white hover:bg-blue-50 text-blue-900 border border-blue-200 disabled:opacity-50 rounded-md text-[10px] font-semibold transition flex items-center gap-1 cursor-pointer"
+                        title="Simülasyon E-posta gönder ve sağlayıcıyı kaydet"
+                      >
+                        {sendingKey === `${idx}-EMAIL` ? <Loader2 size={10} className="animate-spin" /> : <Mail size={10} />}
+                        <span>E-posta</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setEditingIdx(isEditing ? null : idx)}
+                        className="ml-auto px-2 py-1 bg-white hover:bg-neutral-100 text-neutral-600 border border-neutral-200 rounded-md text-[10px] font-semibold transition flex items-center gap-1 cursor-pointer"
+                        title="Telefon, e-posta veya mesaj metnini düzenle"
+                      >
+                        <Edit3 size={10} />
+                        <span>{isEditing ? 'Kapat' : 'Düzenle'}</span>
+                      </button>
+                    </div>
                   </div>
-                  <div className="text-[10px] text-neutral-600 mt-1">
-                    📍 {item.location} • #{item.matchedTag}
-                  </div>
-                  <div className="text-[10px] text-neutral-500 mt-0.5">
-                    {item.reason}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -349,7 +551,7 @@ function WozAgentSearch({ req, activeTags, aiApiKey }) {
 
 // ⭐ AKILLI ETİKETLEME + YENİ ETİKET ÖNERİSİ + ÇOKLU TAG DROPDOWN İÇEREN WOZ KARTI ⭐
 // ⭐ AKILLI ETİKETLEME + YENİ ETİKET ÖNERİSİ + FREE TEXT + ÇOKLU TAG DROPDOWN İÇEREN WOZ KARTI ⭐
-const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTags, tagsLoaded, aiApiKey }) => {
+  const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTags, tagsLoaded, aiApiKey, onOutreachSuccess}) => {
   const { API_BASE } = useAuth();
   const [isAddingTag, setIsAddingTag] = useState(false);
   const [newTagText, setNewTagText] = useState('');
@@ -742,7 +944,7 @@ const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTag
         </div>
       </div>
 
-      <WozAgentSearch req={req} activeTags={localTags} aiApiKey={aiApiKey} />
+      <WozAgentSearch req={req} activeTags={localTags} aiApiKey={aiApiKey} onOutreachSuccess={onOutreachSuccess} />
     </div>
   );
 });
@@ -1358,6 +1560,7 @@ export default function AdminDashboard() {
                   availableTags={tags}
                   tagsLoaded={Boolean(rawTags)}
                   aiApiKey={aiApiKey}
+                  onOutreachSuccess={handleAgentOutreachSuccess}
                 />
               ))
             )}

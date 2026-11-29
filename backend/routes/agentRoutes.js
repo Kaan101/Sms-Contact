@@ -2,8 +2,9 @@
 const express = require('express');
 const router = express.Router();
 const { searchProvidersByRequest, suggestOrMatchTags } = require('../services/agentSearchService');
+const { saveProviderAndSendOutreach } = require('../services/agentOutreachService');
 
-// Salt okunur: DB'ye hiçbir şey yazmaz, API key'e göre modeli algılayıp 4 aday döner
+// Salt okunur: API key'e göre modeli algılayıp telefon & e-posta dahil 4 aday döner
 router.post('/search', async (req, res) => {
   try {
     const { keywords = '', location = '', tags = [], apiKey: bodyKey = '' } = req.body || {};
@@ -45,6 +46,26 @@ router.post('/suggest-tags', async (req, res) => {
     console.error('[AGENT TAG SUGGEST ERROR]:', error.message);
     return res.status(500).json({
       error: error.message || 'Etiket analizi sırasında hata oluştu.'
+    });
+  }
+});
+
+// Seçilen AI öneri sağlayıcısını sisteme kaydeder ve simülasyon SMS / E-posta gönderir
+router.post('/outreach', async (req, res) => {
+  try {
+    const { candidate, request, channels, customMessage } = req.body || {};
+    const result = await saveProviderAndSendOutreach({
+      candidate,
+      request,
+      channels,
+      customMessage
+    });
+    return res.status(200).json(result);
+  } catch (error) {
+    console.error('[AGENT OUTREACH ERROR]:', error.message);
+    const status = error.statusCode || 500;
+    return res.status(status).json({
+      error: error.message || 'Mesaj gönderme ve sağlayıcı kaydetme sırasında hata oluştu.'
     });
   }
 });

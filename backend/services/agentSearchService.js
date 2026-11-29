@@ -37,7 +37,7 @@ function detectProviderFromKey(rawKey = '') {
   throw new Error('Desteklenmeyen API key formatı. Geçerli önekler: AIza..., sk-..., sk-ant-..., sk-or-..., gsk_...');
 }
 
-// 1. AŞAMA PROMPT: JSON zorlamadan, chat ekranındaki gibi derin yerel web araması yap
+// 1. AŞAMA PROMPT: Telefon VE E-posta adresleriyle birlikte derin yerel web araması
 function buildResearchPrompt({ keywords, location, cleanTags }) {
   const tagText = cleanTags.length ? cleanTags.join(', ') : '';
   const locText = location.trim() || 'İstanbul, Türkiye';
@@ -51,13 +51,13 @@ function buildResearchPrompt({ keywords, location, cleanTags }) {
     '',
     'Arama Kuralları:',
     `- "${locText}" bölgesinde (veya hemen yakın çevresinde) bu işi fiilen yapan TAM 4 adet gerçek ve aktif işletme/usta bul.`,
-    '- Gerçek işletme adı, mümkünse web sitesinde veya Google işletme kayıtlarında yer alan gerçek telefon numarası, açık ilçe/semt bilgisi ve kaynak bilgisini (web sitesi veya rehber adı) çıkar.',
-    '- Telefon numarasını arama sonuçlarında net göremiyorsan asla uydurma; "Webden doğrulanmalı" diye belirt.',
+    '- Her işletme için şu bilgileri topla: Gerçek işletme adı, web sitesindeki veya işletme kaydındaki gerçek telefon numarası, resmi e-posta adresi (iletişim sayfasında veya rehberde varsa), ilçe/semt bilgisi ve kaynak adı.',
+    '- Telefon numarasını veya e-posta adresini arama sonuçlarında net göremiyorsan asla uydurma; ilgili alan için "Webden doğrulanmalı" yaz.',
     '- 4 işletmeyi madde madde, net bilgilerle yaz.'
   ].filter(Boolean).join('\n');
 }
 
-// 2. AŞAMA PROMPT: Araştırma metnini bozulmayacak saf JSON'a çevir
+// 2. AŞAMA PROMPT: Araştırma metnini email dahil saf JSON'a çevir
 function buildFormatterPrompt({ researchText, groundingSources, location, primaryTag }) {
   const sourcesBlock = groundingSources.length
     ? `\nDoğrulanmış Web Kaynakları:\n${groundingSources.slice(0, 8).join('\n')}`
@@ -67,7 +67,7 @@ function buildFormatterPrompt({ researchText, groundingSources, location, primar
     'Aşağıdaki araştırma notlarından TAM 4 adet hizmet sağlayıcıyı geçerli JSON nesnesine dönüştür.',
     'Sadece JSON döndür. Metin içinde çift tırnak kullanman gerekirse tek tırnak kullan.',
     'Şema:',
-    '{"results":[{"name":"Firma Adı","phone":"Telefon veya Webden doğrulanmalı","location":"İlçe, İl","matchedTag":"İlgili Etiket","source":"Web sitesi veya kaynak adı","reason":"Neden uygun (maksimum 1 kısa cümle)"}]}',
+    '{"results":[{"name":"Firma Adı","phone":"Telefon veya Webden doğrulanmalı","email":"E-posta veya Webden doğrulanmalı","location":"İlçe, İl","matchedTag":"İlgili Etiket","source":"Web sitesi veya kaynak adı","reason":"Neden uygun (maksimum 1 kısa cümle)"}]}',
     '',
     `Varsayılan Lokasyon: ${location || 'Belirtilen Bölge'}`,
     `Varsayılan Etiket: ${primaryTag || 'Genel'}`,
@@ -106,6 +106,7 @@ function normalizeResults(parsed, fallbackLocation, fallbackTag) {
   return list.slice(0, 4).map((item, idx) => ({
     name: String(item?.name || `Önerilen Firma ${idx + 1}`).trim(),
     phone: String(item?.phone || 'Webden doğrulanmalı').trim(),
+    email: String(item?.email || 'Webden doğrulanmalı').trim(),
     location: String(item?.location || fallbackLocation || 'Belirtilen Bölge').trim(),
     matchedTag: String(item?.matchedTag || fallbackTag || 'Genel').trim(),
     source: String(item?.source || 'Web Arama').trim(),
@@ -113,7 +114,6 @@ function normalizeResults(parsed, fallbackLocation, fallbackTag) {
   }));
 }
 
-// --- ORTAK SAF JSON LLM ÇAĞRISI (ETİKETLEME & BİÇİMLENDİRME İÇİN) ---
 async function callProviderJson({ provider, apiKey, model, prompt }) {
   if (provider === 'gemini') {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
@@ -200,7 +200,6 @@ async function callProviderJson({ provider, apiKey, model, prompt }) {
   return data.choices?.[0]?.message?.content || '';
 }
 
-// --- GEMINI (2 AŞAMALI: SEARCH GROUNDING -> NATIVE JSON) ---
 async function runGeminiTwoStep({ apiKey, model, researchPrompt, location, primaryTag }) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
@@ -243,7 +242,6 @@ async function runGeminiTwoStep({ apiKey, model, researchPrompt, location, prima
   return callProviderJson({ provider: 'gemini', apiKey, model, prompt: formatterPrompt });
 }
 
-// --- OPENAI (2 AŞAMALI: WEB SEARCH -> JSON_OBJECT) ---
 async function runOpenAITwoStep({ apiKey, model, researchPrompt, location, primaryTag }) {
   const searchRes = await fetch('https://api.openai.com/v1/responses', {
     method: 'POST',
@@ -295,6 +293,7 @@ async function searchMockProviders({ keywords = '', location = '', cleanTags = [
     {
       name: `${cleanLocation} Merkez ${primaryTag}`,
       phone: '0532 000 01 01',
+      email: 'info@merkezservis.example.com',
       location: cleanLocation,
       matchedTag: primaryTag,
       source: 'MOCK_AGENT',
@@ -303,6 +302,7 @@ async function searchMockProviders({ keywords = '', location = '', cleanTags = [
     {
       name: `Hızlı Müdahale ${primaryTag} Ekibi`,
       phone: '0533 000 02 02',
+      email: 'destek@hizlimudahale.example.com',
       location: `${cleanLocation} Çevresi`,
       matchedTag: cleanTags[1] || primaryTag,
       source: 'MOCK_AGENT',
@@ -311,6 +311,7 @@ async function searchMockProviders({ keywords = '', location = '', cleanTags = [
     {
       name: `ProTeknik ${primaryTag} & Onarım`,
       phone: '0542 000 03 03',
+      email: 'iletisim@proteknik.example.com',
       location: cleanLocation,
       matchedTag: primaryTag,
       source: 'MOCK_AGENT',
@@ -319,6 +320,7 @@ async function searchMockProviders({ keywords = '', location = '', cleanTags = [
     {
       name: `7/24 ${cleanLocation} Uzman Servis`,
       phone: '0555 000 04 04',
+      email: 'servis@uzman724.example.com',
       location: cleanLocation,
       matchedTag: primaryTag,
       source: 'MOCK_AGENT',
@@ -527,7 +529,6 @@ async function suggestOrMatchTags({ keywords = '', location = '', existingTags =
     };
   }
 
-  // 1. Önce hızlı yerel kural eşleşmesi (mevcut etiketlerde birebir/kelime eşleşmesi varsa anında etiketle)
   const ruleMatches = matchExistingTagsByRules(cleanText, normalizedExisting);
   if (ruleMatches.length > 0) {
     return {
@@ -538,7 +539,6 @@ async function suggestOrMatchTags({ keywords = '', location = '', existingTags =
     };
   }
 
-  // 2. Kural eşleşmediyse API key varsa yapay zeka ile semantik kontrol + yeni etiket önerisi
   const resolvedKey = String(
     apiKey ||
     process.env.AI_API_KEY ||
@@ -575,7 +575,6 @@ async function suggestOrMatchTags({ keywords = '', location = '', existingTags =
 
   const parsed = parseJsonSafely(rawJson);
 
-  // Mevcut etiket adlarını birebir doğrula (halüsinasyonla olmayan etiketi "mevcut" sayma)
   const existingMap = new Map(normalizedExisting.map((t) => [trLower(t.tag_name), t.tag_name]));
   const rawMatched = Array.isArray(parsed?.matchedTags) ? parsed.matchedTags : [];
   const validMatched = [];
@@ -622,7 +621,6 @@ async function suggestOrMatchTags({ keywords = '', location = '', existingTags =
     })
     .filter(Boolean);
 
-  // Mükerrer önerileri temizle
   const seen = new Set();
   const uniqueSuggestions = [];
   for (const s of mergedSuggestions) {
