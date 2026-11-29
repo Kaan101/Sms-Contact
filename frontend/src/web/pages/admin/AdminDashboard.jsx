@@ -1,4 +1,4 @@
-import TimeoutTracker from './TimeoutTracker';
+mutateAllDataimport TimeoutTracker from './TimeoutTracker';
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import axios from 'axios';
 import * as XLSX from 'xlsx';
@@ -16,7 +16,7 @@ import { safeArray, safeString, safeLower, getKeywordMetrics, extractAddress, cl
 import ProviderDashboardAkanTalep from './ProviderDashboard_AkanTalep';
 import TrackerDashboardAkanTalep from './TrackerDashboard_AkanTalep';
 
-const APP_VERSION = 'v1.4.0';
+const APP_VERSION = 'v1.4.1';
 const AI_KEY_STORAGE = 'mobool_ai_api_key';
 const MAX_KEYWORD_CHARS = 1000;
 const MAX_KEYWORD_COUNT = 50;
@@ -434,6 +434,17 @@ function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess }) {
                         <span className="text-neutral-700 truncate">
                           ✉️ {draft.email || 'Webden doğrulanmalı'}
                         </span>
+                        {item.website && (
+                          <a
+                            href={item.website}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-blue-600 hover:underline truncate inline-flex items-center gap-1"
+                          >
+                            <ExternalLink size={10} />
+                            <span>{item.website.replace(/^https?:\/\//, '')}</span>
+                          </a>
+                        )}
                       </div>
 
                       <div className="text-[10px] text-neutral-600">

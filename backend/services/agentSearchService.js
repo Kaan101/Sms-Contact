@@ -37,37 +37,228 @@ function detectProviderFromKey(rawKey = '') {
   throw new Error('Desteklenmeyen API key formatı. Geçerli önekler: AIza..., sk-..., sk-ant-..., sk-or-..., gsk_...');
 }
 
-// 1. AŞAMA PROMPT: Telefon VE E-posta adresleriyle birlikte derin yerel web araması
+// =====================================================================
+// KONTAK DOĞRULAMA & WEB SİTESİNDEN TELEFON / E-POSTA ZENGİNLEŞTİRME
+// =====================================================================
+
+const EMAIL_BLACKLIST = [
+  'example.com', 'sentry.io', 'wixpress.com', 'schema.org', 'w3.org',
+  'googleapis.com', 'googleusercontent.com', 'cloudflare.com', 'wordpress.org',
+  'noreply', 'no-reply', 'donotreply', 'mailer-daemon', 'yourname@', 'email@'
+];
+
+function isValidPhone(raw) {
+  const str = String(raw || '').trim();
+  if (!str || /doğrulan|belirtilmedi|bulunamadı|yok|unknown/i.test(str)) return false;
+  const digits = str.replace(/\D/g, '');
+  return digits.length >= 7 && digits.length <= 14;
+}
+
+function isValidEmail(raw) {
+  const str = String(raw || '').trim().toLowerCase();
+  if (!str || /doğrulan|belirtilmedi|bulunamadı|yok|unknown/i.test(str)) return false;
+  if (!/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/.test(str)) return false;
+  if (/\.(png|jpg|jpeg|gif|svg|webp|css|js|ico|woff2?)$/i.test(str)) return false;
+  return !EMAIL_BLACKLIST.some((bad) => str.includes(bad));
+}
+
+function normalizeWebsiteUrl(raw) {
+  const str = String(raw || '').trim();
+  if (!str || /doğrulan|belirtilmedi|bulunamadı|yok/i.test(str)) return '';
+  if (/^https?:\/\//i.test(str)) return str;
+  if (/^[a-z0-9.-]+\.[a-z]{2,}/i.test(str)) return `https://${str}`;
+  return '';
+}
+
+function extractContactsFromHtml(html) {
+  const result = { phone: '', email: '' };
+  if (!html) return result;
+
+  // 1) Önce doğrudan mailto: bağlantılarından e-posta çek
+  const mailtoMatches = [...html.matchAll(/mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/gi)];
+  for (const m of mailtoMatches) {
+    const candidate = decodeURIComponent(m[1] || '').trim().toLowerCase();
+    if (isValidEmail(candidate)) {
+      result.email = candidate;
+      break;
+    }
+  }
+
+  // 2) mailto yoksa sayfa metninde e-posta ara
+  if (!result.email) {
+    const textOnly = html.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ');
+    const emailMatches = [...textOnly.matchAll(/\b([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b/g)];
+    for (const m of emailMatches) {
+      const candidate = (m[1] || '').trim().toLowerCase();
+      if (isValidEmail(candidate)) {
+        result.email = candidate;
+        break;
+      }
+    }
+  }
+
+  // 3) Önce doğrudan tel: bağlantılarından telefon çek
+  const telMatches = [...html.matchAll(/href=["']tel:([^"']+)["']/gi)];
+  for (const m of telMatches) {
+    const candidate = decodeURIComponent(m[1] || '').replace(/[^\d+\s()-]/g, '').trim();
+    if (isValidPhone(candidate)) {
+      result.phone = candidate;
+      break;
+    }
+  }
+
+  // 4) tel: yoksa Türkiye telefon desenlerini (05xx, 02xx, 03xx, 04xx, 0850, 444) tara
+  if (!result.phone) {
+    const plainText = html
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ');
+
+    const phonePatterns = [
+      /(?:\+90|0)\s*\(?\s*5\d{2}\s*\)?[\s.-]*\d{3}[\s.-]*\d{2}[\s.-]*\d{2}/,
+      /(?:\+90|0)\s*\(?\s*[2348]\d{2}\s*\)?[\s.-]*\d{3}[\s.-]*\d{2}[\s.-]*\d{2}/,
+      /\b444[\s.-]*\d[\s.-]*\d{3}\b/
+    ];
+
+    for (const pattern of phonePatterns) {
+      const found = plainText.match(pattern);
+      if (found && isValidPhone(found[0])) {
+        result.phone = found[0].replace(/\s+/g, ' ').trim();
+        break;
+      }
+    }
+  }
+
+  return result;
+}
+
+function findContactPageUrl(html, baseUrl) {
+  if (!html || !baseUrl) return '';
+  const linkMatches = [...html.matchAll(/<a[^>]+href=["']([^"']+)["'][^>]*>/gi)];
+  for (const m of linkMatches) {
+    const href = (m[1] || '').trim();
+    if (!href || href.startsWith('#') || href.startsWith('mailto:') || href.startsWith('tel:') || href.startsWith('javascript:')) {
+      continue;
+    }
+    if (/iletisim|iletişim|contact|bize-ulasin|hakkimizda/i.test(href)) {
+      try {
+        return new URL(href, baseUrl).href;
+      } catch {
+        continue;
+      }
+    }
+  }
+  try {
+    return new URL('/iletisim', baseUrl).href;
+  } catch {
+    return '';
+  }
+}
+
+async function fetchHtmlWithTimeout(url, timeoutMs = 3500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; MoboolBot/1.0; +https://www.mobool.com)',
+        Accept: 'text/html,application/xhtml+xml'
+      }
+    });
+    if (!res.ok) return '';
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('text/html') && !contentType.includes('text/plain')) return '';
+    const text = await res.text();
+    return text.slice(0, 250000);
+  } catch {
+    return '';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function enrichCandidateContacts(item) {
+  const hasPhone = isValidPhone(item.phone);
+  const hasEmail = isValidEmail(item.email);
+  const website = normalizeWebsiteUrl(item.website || item.source);
+
+  if (!website || (hasPhone && hasEmail)) {
+    return { ...item, website: website || item.website || '' };
+  }
+
+  let phone = hasPhone ? item.phone : '';
+  let email = hasEmail ? item.email : '';
+
+  // 1) Ana sayfayı tara
+  const homeHtml = await fetchHtmlWithTimeout(website, 3000);
+  if (homeHtml) {
+    const homeContacts = extractContactsFromHtml(homeHtml);
+    if (!phone && homeContacts.phone) phone = homeContacts.phone;
+    if (!email && homeContacts.email) email = homeContacts.email;
+
+    // 2) Hâlâ eksik varsa /iletisim veya contact sayfasını tara
+    if (!phone || !email) {
+      const contactUrl = findContactPageUrl(homeHtml, website);
+      if (contactUrl && contactUrl !== website) {
+        const contactHtml = await fetchHtmlWithTimeout(contactUrl, 3000);
+        if (contactHtml) {
+          const contactPageData = extractContactsFromHtml(contactHtml);
+          if (!phone && contactPageData.phone) phone = contactPageData.phone;
+          if (!email && contactPageData.email) email = contactPageData.email;
+        }
+      }
+    }
+  }
+
+  return {
+    ...item,
+    phone: phone || 'Webden doğrulanmalı',
+    email: email || 'Webden doğrulanmalı',
+    website
+  };
+}
+
+// =====================================================================
+// 1. VE 2. AŞAMA PROMPTLAR (KONTAK BİLGİLERİ ÖNCELİKLİ)
+// =====================================================================
+
 function buildResearchPrompt({ keywords, location, cleanTags }) {
   const tagText = cleanTags.length ? cleanTags.join(', ') : '';
   const locText = location.trim() || 'İstanbul, Türkiye';
   const kwText = keywords.trim() || tagText || 'Teknik servis';
 
   return [
-    'Türkiye yerel hizmet piyasası için Google/web araması yaparak gerçek hizmet sağlayıcı bul.',
+    'Türkiye yerel hizmet piyasası için Google/web araması yaparak gerçek hizmet sağlayıcılar ve DOĞRUDAN İLETİŞİM BİLGİLERİNİ bul.',
     `Aranacak Lokasyon: ${locText}`,
     `Müşteri Talebi / Anahtar Kelimeler: ${kwText}`,
     tagText ? `Hizmet Etiketleri: ${tagText}` : '',
     '',
     'Arama Kuralları:',
     `- "${locText}" bölgesinde (veya hemen yakın çevresinde) bu işi fiilen yapan TAM 4 adet gerçek ve aktif işletme/usta bul.`,
-    '- Her işletme için şu bilgileri topla: Gerçek işletme adı, web sitesindeki veya işletme kaydındaki gerçek telefon numarası, resmi e-posta adresi (iletişim sayfasında veya rehberde varsa), ilçe/semt bilgisi ve kaynak adı.',
-    '- Telefon numarasını veya e-posta adresini arama sonuçlarında net göremiyorsan asla uydurma; ilgili alan için "Webden doğrulanmalı" yaz.',
-    '- 4 işletmeyi madde madde, net bilgilerle yaz.'
+    '- Özellikle kendi web sitesi, telefon numarası ve e-posta adresi (iletişim sayfasında veya rehberde yayınlanmış) bulunan işletmeleri önceliklendir.',
+    '- Her işletme için şu alanları eksiksiz araştır:',
+    '  1) Gerçek Firma Adı',
+    '  2) Telefon Numarası (GSM veya sabit hat)',
+    '  3) E-posta Adresi (ör. info@..., iletisim@... - iletişim sayfalarını kontrol et)',
+    '  4) Resmi Web Sitesi URL (https://...)',
+    '  5) İlçe / İl ve kısa uygunluk sebebi',
+    '- Arama sonuçlarında gerçekten göremediğin telefon veya e-postayı ASLA uydurma; sadece o alan için "Webden doğrulanmalı" yaz, ancak bulabildiğin web sitesi adresini mutlaka ekle.'
   ].filter(Boolean).join('\n');
 }
 
-// 2. AŞAMA PROMPT: Araştırma metnini email dahil saf JSON'a çevir
 function buildFormatterPrompt({ researchText, groundingSources, location, primaryTag }) {
   const sourcesBlock = groundingSources.length
-    ? `\nDoğrulanmış Web Kaynakları:\n${groundingSources.slice(0, 8).join('\n')}`
+    ? `\nDoğrulanmış Web Kaynakları:\n${groundingSources.slice(0, 10).join('\n')}`
     : '';
 
   return [
     'Aşağıdaki araştırma notlarından TAM 4 adet hizmet sağlayıcıyı geçerli JSON nesnesine dönüştür.',
     'Sadece JSON döndür. Metin içinde çift tırnak kullanman gerekirse tek tırnak kullan.',
     'Şema:',
-    '{"results":[{"name":"Firma Adı","phone":"Telefon veya Webden doğrulanmalı","email":"E-posta veya Webden doğrulanmalı","location":"İlçe, İl","matchedTag":"İlgili Etiket","source":"Web sitesi veya kaynak adı","reason":"Neden uygun (maksimum 1 kısa cümle)"}]}',
+    '{"results":[{"name":"Firma Adı","phone":"Telefon veya Webden doğrulanmalı","email":"E-posta veya Webden doğrulanmalı","website":"https://... veya boş string","location":"İlçe, İl","matchedTag":"İlgili Etiket","source":"Web sitesi adı veya rehber","reason":"Neden uygun (maksimum 1 kısa cümle)"}]}',
     '',
     `Varsayılan Lokasyon: ${location || 'Belirtilen Bölge'}`,
     `Varsayılan Etiket: ${primaryTag || 'Genel'}`,
@@ -107,6 +298,7 @@ function normalizeResults(parsed, fallbackLocation, fallbackTag) {
     name: String(item?.name || `Önerilen Firma ${idx + 1}`).trim(),
     phone: String(item?.phone || 'Webden doğrulanmalı').trim(),
     email: String(item?.email || 'Webden doğrulanmalı').trim(),
+    website: normalizeWebsiteUrl(item?.website || ''),
     location: String(item?.location || fallbackLocation || 'Belirtilen Bölge').trim(),
     matchedTag: String(item?.matchedTag || fallbackTag || 'Genel').trim(),
     source: String(item?.source || 'Web Arama').trim(),
@@ -225,7 +417,12 @@ async function runGeminiTwoStep({ apiKey, model, researchPrompt, location, prima
   const researchText = (candidate?.content?.parts || []).map((p) => p.text || '').join('\n').trim();
   const chunks = candidate?.groundingMetadata?.groundingChunks || [];
   const groundingSources = chunks
-    .map((c) => (c.web ? `${c.web.title || 'Kaynak'}: ${c.web.uri || ''}` : ''))
+    .map((c) => {
+      if (!c.web) return '';
+      const title = c.web.title || 'Kaynak';
+      const uri = c.web.uri || '';
+      return `${title} (${uri})`;
+    })
     .filter(Boolean);
 
   if (!researchText) {
@@ -239,7 +436,8 @@ async function runGeminiTwoStep({ apiKey, model, researchPrompt, location, prima
     primaryTag
   });
 
-  return callProviderJson({ provider: 'gemini', apiKey, model, prompt: formatterPrompt });
+  const jsonText = await callProviderJson({ provider: 'gemini', apiKey, model, prompt: formatterPrompt });
+  return { jsonText, groundingChunks: chunks };
 }
 
 async function runOpenAITwoStep({ apiKey, model, researchPrompt, location, primaryTag }) {
@@ -279,7 +477,27 @@ async function runOpenAITwoStep({ apiKey, model, researchPrompt, location, prima
     primaryTag
   });
 
-  return callProviderJson({ provider: 'openai', apiKey, model, prompt: formatterPrompt });
+  const jsonText = await callProviderJson({ provider: 'openai', apiKey, model, prompt: formatterPrompt });
+  return { jsonText, groundingChunks: [] };
+}
+
+// Gemini grounding domain başlıklarından eksik web sitesi URL'sini eşleştir
+function attachFallbackWebsites(results, groundingChunks = []) {
+  const domains = groundingChunks
+    .map((c) => {
+      const title = String(c?.web?.title || '').trim();
+      const uri = String(c?.web?.uri || '').trim();
+      const domainUrl = /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(title) ? `https://${title}` : uri;
+      return { title: trLower(title), url: normalizeWebsiteUrl(domainUrl) };
+    })
+    .filter((d) => d.url);
+
+  return results.map((item) => {
+    if (item.website) return item;
+    const nameTokens = trLower(item.name).split(/[^a-zçğıöşü0-9]+/i).filter((w) => w.length >= 4);
+    const matchedDomain = domains.find((d) => nameTokens.some((tok) => d.title.includes(tok)));
+    return matchedDomain ? { ...item, website: matchedDomain.url } : item;
+  });
 }
 
 async function searchMockProviders({ keywords = '', location = '', cleanTags = [] }) {
@@ -294,6 +512,7 @@ async function searchMockProviders({ keywords = '', location = '', cleanTags = [
       name: `${cleanLocation} Merkez ${primaryTag}`,
       phone: '0532 000 01 01',
       email: 'info@merkezservis.example.com',
+      website: 'https://merkezservis.example.com',
       location: cleanLocation,
       matchedTag: primaryTag,
       source: 'MOCK_AGENT',
@@ -303,6 +522,7 @@ async function searchMockProviders({ keywords = '', location = '', cleanTags = [
       name: `Hızlı Müdahale ${primaryTag} Ekibi`,
       phone: '0533 000 02 02',
       email: 'destek@hizlimudahale.example.com',
+      website: 'https://hizlimudahale.example.com',
       location: `${cleanLocation} Çevresi`,
       matchedTag: cleanTags[1] || primaryTag,
       source: 'MOCK_AGENT',
@@ -312,6 +532,7 @@ async function searchMockProviders({ keywords = '', location = '', cleanTags = [
       name: `ProTeknik ${primaryTag} & Onarım`,
       phone: '0542 000 03 03',
       email: 'iletisim@proteknik.example.com',
+      website: 'https://proteknik.example.com',
       location: cleanLocation,
       matchedTag: primaryTag,
       source: 'MOCK_AGENT',
@@ -321,6 +542,7 @@ async function searchMockProviders({ keywords = '', location = '', cleanTags = [
       name: `7/24 ${cleanLocation} Uzman Servis`,
       phone: '0555 000 04 04',
       email: 'servis@uzman724.example.com',
+      website: 'https://uzman724.example.com',
       location: cleanLocation,
       matchedTag: primaryTag,
       source: 'MOCK_AGENT',
@@ -357,23 +579,28 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
 
   const researchPrompt = buildResearchPrompt({ keywords, location, cleanTags });
   let jsonText = '';
+  let groundingChunks = [];
 
   if (detected.provider === 'gemini') {
-    jsonText = await runGeminiTwoStep({
+    const out = await runGeminiTwoStep({
       apiKey: resolvedKey,
       model: detected.model,
       researchPrompt,
       location,
       primaryTag
     });
+    jsonText = out.jsonText;
+    groundingChunks = out.groundingChunks;
   } else if (detected.provider === 'openai') {
-    jsonText = await runOpenAITwoStep({
+    const out = await runOpenAITwoStep({
       apiKey: resolvedKey,
       model: detected.model,
       researchPrompt,
       location,
       primaryTag
     });
+    jsonText = out.jsonText;
+    groundingChunks = out.groundingChunks;
   } else {
     const prompt = buildFormatterPrompt({
       researchText: researchPrompt,
@@ -390,7 +617,16 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
   }
 
   const parsed = parseJsonSafely(jsonText);
-  const results = normalizeResults(parsed, location, primaryTag);
+  const baseResults = attachFallbackWebsites(
+    normalizeResults(parsed, location, primaryTag),
+    groundingChunks
+  );
+
+  // 3. AŞAMA: Telefon veya e-postası eksik adayların web sitelerini paralel tarayıp kontakları tamamla
+  const enrichedSettled = await Promise.allSettled(
+    baseResults.map((item) => enrichCandidateContacts(item))
+  );
+  const results = enrichedSettled.map((res, idx) => (res.status === 'fulfilled' ? res.value : baseResults[idx]));
 
   return {
     mode: 'live',
