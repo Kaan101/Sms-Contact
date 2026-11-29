@@ -1078,6 +1078,10 @@ export default function AdminDashboard() {
     await Promise.all([mutatePending(), mutateProviders(), mutateMatched(), mutateSms(), mutateFeatures(), mutateTests(), mutateSettings(), mutateTags()]);
   };
 
+  const handleAgentOutreachSuccess = useCallback(async () => {
+    await Promise.all([mutateProviders(), mutateSms()]);
+  }, [mutateProviders, mutateSms]);
+
   const handleEditTagClick = useCallback((tagItem) => {
     setEditingTagId(tagItem.id);
     setTagFormData({
