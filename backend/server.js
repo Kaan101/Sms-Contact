@@ -14,6 +14,9 @@ if (typeof startCronJobs === 'function') {
   startCronJobs(); // Sunucu kalktığında botu da çalıştır
 }
 
+app.use(cors());
+app.use(express.json());
+
 const agentRoutes = require('./routes/agentRoutes');
 app.use('/api/agent', agentRoutes);
 
@@ -29,6 +32,14 @@ app.use('/api', apiRoutes);
 app.get('/', (req, res) => {
   res.send('Sms-Contact API çalışıyor.');
 });
+
+// 1. ÖNCE middleware'ler gelmeli
+app.use(cors());
+app.use(express.json());
+
+// 2. SONRA tüm route'lar (diğerleri /api ile başlıyorsa /api/agent kullan)
+const agentRoutes = require('./routes/agentRoutes');
+app.use('/api/agent', agentRoutes);
 
 // Sunucuyu başlat ve DB tablolarını senkronize et
 const startServer = async () => {
