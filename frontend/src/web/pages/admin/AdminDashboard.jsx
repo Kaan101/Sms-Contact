@@ -16,7 +16,7 @@ import { safeArray, safeString, safeLower, getKeywordMetrics, extractAddress, cl
 import ProviderDashboardAkanTalep from './ProviderDashboard_AkanTalep';
 import TrackerDashboardAkanTalep from './TrackerDashboard_AkanTalep';
 
-const APP_VERSION = 'v1.3.0';
+const APP_VERSION = 'v1.3.1';
 const AI_KEY_STORAGE = 'mobool_ai_api_key';
 const MAX_KEYWORD_CHARS = 1000;
 const MAX_KEYWORD_COUNT = 50;
@@ -348,6 +348,7 @@ function WozAgentSearch({ req, activeTags, aiApiKey }) {
 }
 
 // ⭐ AKILLI ETİKETLEME + YENİ ETİKET ÖNERİSİ + ÇOKLU TAG DROPDOWN İÇEREN WOZ KARTI ⭐
+// ⭐ AKILLI ETİKETLEME + YENİ ETİKET ÖNERİSİ + FREE TEXT + ÇOKLU TAG DROPDOWN İÇEREN WOZ KARTI ⭐
 const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTags, tagsLoaded, aiApiKey }) => {
   const { API_BASE } = useAuth();
   const [isAddingTag, setIsAddingTag] = useState(false);
@@ -362,6 +363,7 @@ const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTag
   const [tagError, setTagError] = useState(null);
   const [tagAnalyzing, setTagAnalyzing] = useState(false);
   const [creatingSuggestedTag, setCreatingSuggestedTag] = useState(null);
+  const [customSuggestedTag, setCustomSuggestedTag] = useState('');
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -415,7 +417,6 @@ const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTag
       const suggested = safeArray(data.suggestedNewTags);
 
       if (matched.length > 0) {
-        // Mevcut etiket bulundu -> talebi otomatik etiketle
         for (const tagName of matched) {
           await onAddTag(req.id, tagName, false);
         }
@@ -427,7 +428,6 @@ const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTag
           setTagStatusMsg(msg);
         }
       } else {
-        // Mevcut etiketlerde karşılığı yok -> yeni etiket önerilerini göster
         autoTagCache.set(req.id, { suggestedNewTags: suggested, statusMsg: '' });
         if (mountedRef.current) {
           setTagSuggestions(suggested);
@@ -445,23 +445,21 @@ const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTag
     }
   }, [API_BASE, aiApiKey, availableTags, onAddTag, req.id, req.location, req.raw_text]);
 
-  // Etiketsiz talepler WOZ Havuzuna geldiğinde sırayla otomatik kontrol et
   useEffect(() => {
     if (!tagsLoaded) return;
     if (localTags.length > 0) return;
     if (autoTagCache.has(req.id)) return;
 
-    // Eşzamanlı tekrar çağrıyı önlemek için hemen rezerve et
     autoTagCache.set(req.id, { suggestedNewTags: [], statusMsg: '' });
     enqueueTagTask(() => runSmartTagging(true));
   }, [tagsLoaded, localTags.length, req.id, runSmartTagging]);
 
-  // Admin önerilen yeni etikete tıkladığında: Etiketi oluştur + talebe ekle
   const handleAcceptSuggestedTag = async (sug) => {
     const tagStr = String(sug?.tag_name || '').replace(/^#/, '').trim();
     if (!tagStr) return;
 
     setCreatingSuggestedTag(tagStr);
+    setTagError(null);
     try {
       await onAddTag(req.id, tagStr, true, safeArray(sug.keywords));
       setLocalTags((prev) => (prev.includes(tagStr) ? prev : [...prev, tagStr]));
@@ -473,6 +471,40 @@ const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTag
       autoTagCache.set(req.id, { suggestedNewTags: remaining, statusMsg: msg });
     } catch (err) {
       setTagError('Yeni etiket oluşturulurken hata oluştu.');
+    } finally {
+      setCreatingSuggestedTag(null);
+    }
+  };
+
+  // Öneri kutusundaki free text alanından manuel yeni etiket oluştur & talebe ekle
+  const handleCreateCustomSuggestedTag = async () => {
+    const tagStr = customSuggestedTag.trim().replace(/^#/, '').trim();
+    if (!tagStr) return;
+
+    setCreatingSuggestedTag('CUSTOM');
+    setTagError(null);
+    try {
+      const lowerTag = tagStr.toLocaleLowerCase('tr-TR');
+      const alreadyExists = safeArray(availableTags).some(
+        (t) => String(t.tag_name || t.name || t).replace(/^#/, '').trim().toLocaleLowerCase('tr-TR') === lowerTag
+      );
+
+      await onAddTag(req.id, tagStr, !alreadyExists, [lowerTag]);
+      setLocalTags((prev) => (prev.includes(tagStr) ? prev : [...prev, tagStr]));
+      setCustomSuggestedTag('');
+
+      const remaining = tagSuggestions.filter(
+        (item) => String(item.tag_name || '').trim().toLocaleLowerCase('tr-TR') !== lowerTag
+      );
+      const msg = alreadyExists
+        ? `#${tagStr} (mevcut etiket) talebe eklendi.`
+        : `#${tagStr} oluşturuldu ve talebe eklendi.`;
+
+      setTagSuggestions(remaining);
+      setTagStatusMsg(msg);
+      autoTagCache.set(req.id, { suggestedNewTags: remaining, statusMsg: msg });
+    } catch (err) {
+      setTagError('Özel etiket eklenirken hata oluştu.');
     } finally {
       setCreatingSuggestedTag(null);
     }
@@ -546,7 +578,7 @@ const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTag
             </div>
           )}
 
-          {/* OTOMATİK ETİKETLEME DURUMU VEYA YENİ ETİKET ÖNERİLERİ */}
+          {/* OTOMATİK ETİKETLEME DURUMU VEYA YENİ ETİKET ÖNERİLERİ + FREE TEXT */}
           {tagAnalyzing && (
             <div className="flex items-center gap-1.5 text-[11px] text-blue-800 pt-1 font-medium">
               <Loader2 size={12} className="animate-spin" />
@@ -568,13 +600,25 @@ const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTag
           )}
 
           {!tagAnalyzing && tagSuggestions.length > 0 && (
-            <div className="mt-2 p-2.5 bg-amber-50/70 border border-amber-200 rounded-xl space-y-1.5">
+            <div className="mt-2 p-2.5 bg-amber-50/70 border border-amber-200 rounded-xl space-y-2">
               <div className="flex items-center justify-between gap-2 text-[10px] font-bold text-amber-900">
                 <span className="flex items-center gap-1">
                   <Tag size={11} className="text-amber-700" />
                   Mevcut etiketlerde bulunamadı — Yeni Etiket Önerileri (Tıkla → Oluştur & Talebe Ekle):
                 </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTagSuggestions([]);
+                    autoTagCache.set(req.id, { suggestedNewTags: [], statusMsg: tagStatusMsg });
+                  }}
+                  className="text-amber-700/70 hover:text-amber-950 p-0.5 rounded cursor-pointer"
+                  title="Önerileri Gizle"
+                >
+                  <X size={12} />
+                </button>
               </div>
+
               <div className="flex flex-wrap gap-1.5">
                 {tagSuggestions.map((sug, idx) => {
                   const isCreating = creatingSuggestedTag === sug.tag_name;
@@ -598,6 +642,33 @@ const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTag
                     </button>
                   );
                 })}
+              </div>
+
+              {/* Free Text Yeni Etiket Ekleme Alanı */}
+              <div className="pt-2 border-t border-amber-200/80 flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={customSuggestedTag}
+                  onChange={(e) => setCustomSuggestedTag(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleCreateCustomSuggestedTag();
+                    }
+                  }}
+                  disabled={Boolean(creatingSuggestedTag)}
+                  placeholder="Veya kendi yeni etiketini yaz (örn: Piyano Akort)..."
+                  className="flex-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border border-amber-300 bg-white text-neutral-900 outline-none focus:border-blue-900 disabled:opacity-50"
+                />
+                <button
+                  type="button"
+                  disabled={Boolean(creatingSuggestedTag) || !customSuggestedTag.trim()}
+                  onClick={handleCreateCustomSuggestedTag}
+                  className="px-3 py-1.5 bg-blue-900 hover:bg-blue-800 disabled:opacity-50 text-white rounded-lg text-[11px] font-bold transition flex items-center gap-1 cursor-pointer shrink-0 shadow-2xs"
+                >
+                  {creatingSuggestedTag === 'CUSTOM' ? <Loader2 size={11} className="animate-spin" /> : <Plus size={11} />}
+                  <span>Oluştur & Ekle</span>
+                </button>
               </div>
             </div>
           )}
