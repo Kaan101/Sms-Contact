@@ -1,5 +1,9 @@
 // backend/services/agentSearchService.js
 
+function trLower(str) {
+  return String(str || '').toLocaleLowerCase('tr-TR').trim();
+}
+
 function normalizeTags(tags) {
   if (Array.isArray(tags)) {
     return tags.filter(Boolean).map((t) => String(t).replace(/^#/, '').trim());
@@ -86,7 +90,6 @@ function parseJsonSafely(rawText) {
     cleaned = cleaned.slice(firstBrace, lastBrace + 1);
   }
 
-  // Olası grounding atıflarını ([1], [1, 2]) ve sondaki fazlalık virgülleri temizle
   cleaned = cleaned
     .replace(/([}\]])\s*\[\d+(?:\s*,\s*\d+)*\]/g, '$1')
     .replace(/,\s*([}\]])/g, '$1');
@@ -110,11 +113,97 @@ function normalizeResults(parsed, fallbackLocation, fallbackTag) {
   }));
 }
 
+// --- ORTAK SAF JSON LLM ÇAĞRISI (ETİKETLEME & BİÇİMLENDİRME İÇİN) ---
+async function callProviderJson({ provider, apiKey, model, prompt }) {
+  if (provider === 'gemini') {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: 'application/json'
+        }
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error?.message || `Gemini JSON hatası (${res.status})`);
+    return (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('\n');
+  }
+
+  if (provider === 'openai') {
+    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`
+      },
+      body: JSON.stringify({
+        model,
+        response_format: { type: 'json_object' },
+        messages: [{ role: 'user', content: prompt }]
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error?.message || `OpenAI JSON hatası (${res.status})`);
+    return data.choices?.[0]?.message?.content || '';
+  }
+
+  if (provider === 'anthropic') {
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01'
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 1200,
+        messages: [{ role: 'user', content: prompt }]
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error?.message || `Anthropic API hatası (${res.status})`);
+    return (data.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n');
+  }
+
+  const endpoint = provider === 'groq'
+    ? 'https://api.groq.com/openai/v1/chat/completions'
+    : 'https://openrouter.ai/api/v1/chat/completions';
+
+  const extraHeaders = provider === 'openrouter'
+    ? { 'HTTP-Referer': 'https://www.mobool.com', 'X-Title': 'Mobool Admin Agent' }
+    : {};
+
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+      ...extraHeaders
+    },
+    body: JSON.stringify({
+      model,
+      temperature: 0.1,
+      response_format: { type: 'json_object' },
+      messages: [{ role: 'user', content: prompt }]
+    })
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error?.message || `API hatası (${res.status})`);
+  return data.choices?.[0]?.message?.content || '';
+}
+
 // --- GEMINI (2 AŞAMALI: SEARCH GROUNDING -> NATIVE JSON) ---
 async function runGeminiTwoStep({ apiKey, model, researchPrompt, location, primaryTag }) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
-  // 1. Aşama: Serbest web araması
   const searchRes = await fetch(url, {
     method: 'POST',
     headers: {
@@ -144,7 +233,6 @@ async function runGeminiTwoStep({ apiKey, model, researchPrompt, location, prima
     throw new Error('Gemini web aramasından metin yanıtı dönmedi.');
   }
 
-  // 2. Aşama: Native JSON modu ile hatasız yapılandırma
   const formatterPrompt = buildFormatterPrompt({
     researchText,
     groundingSources,
@@ -152,32 +240,11 @@ async function runGeminiTwoStep({ apiKey, model, researchPrompt, location, prima
     primaryTag
   });
 
-  const formatRes = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey
-    },
-    body: JSON.stringify({
-      contents: [{ role: 'user', parts: [{ text: formatterPrompt }] }],
-      generationConfig: {
-        temperature: 0,
-        responseMimeType: 'application/json'
-      }
-    })
-  });
-
-  const formatData = await formatRes.json();
-  if (!formatRes.ok) {
-    throw new Error(formatData.error?.message || `Gemini JSON biçimlendirme hatası (${formatRes.status})`);
-  }
-
-  return (formatData.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('\n');
+  return callProviderJson({ provider: 'gemini', apiKey, model, prompt: formatterPrompt });
 }
 
 // --- OPENAI (2 AŞAMALI: WEB SEARCH -> JSON_OBJECT) ---
 async function runOpenAITwoStep({ apiKey, model, researchPrompt, location, primaryTag }) {
-  // 1. Aşama: Web araması
   const searchRes = await fetch('https://api.openai.com/v1/responses', {
     method: 'POST',
     headers: {
@@ -207,7 +274,6 @@ async function runOpenAITwoStep({ apiKey, model, researchPrompt, location, prima
     researchText = chunks.join('\n').trim();
   }
 
-  // 2. Aşama: JSON nesnesi garantisi
   const formatterPrompt = buildFormatterPrompt({
     researchText,
     groundingSources: [],
@@ -215,89 +281,7 @@ async function runOpenAITwoStep({ apiKey, model, researchPrompt, location, prima
     primaryTag
   });
 
-  const formatRes = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`
-    },
-    body: JSON.stringify({
-      model,
-      response_format: { type: 'json_object' },
-      messages: [{ role: 'user', content: formatterPrompt }]
-    })
-  });
-
-  const formatData = await formatRes.json();
-  if (!formatRes.ok) {
-    throw new Error(formatData.error?.message || `OpenAI JSON biçimlendirme hatası (${formatRes.status})`);
-  }
-
-  return formatData.choices?.[0]?.message?.content || '';
-}
-
-async function callAnthropic({ apiKey, model, researchPrompt, location, primaryTag }) {
-  const prompt = buildFormatterPrompt({
-    researchText: researchPrompt,
-    groundingSources: [],
-    location,
-    primaryTag
-  });
-
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01'
-    },
-    body: JSON.stringify({
-      model,
-      max_tokens: 1200,
-      messages: [{ role: 'user', content: prompt }]
-    })
-  });
-
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error?.message || `Anthropic API hatası (${res.status})`);
-  }
-
-  return (data.content || [])
-    .filter((b) => b.type === 'text')
-    .map((b) => b.text)
-    .join('\n');
-}
-
-async function callOpenAICompatible({ endpoint, apiKey, model, researchPrompt, location, primaryTag, extraHeaders = {} }) {
-  const prompt = buildFormatterPrompt({
-    researchText: researchPrompt,
-    groundingSources: [],
-    location,
-    primaryTag
-  });
-
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-      ...extraHeaders
-    },
-    body: JSON.stringify({
-      model,
-      temperature: 0.2,
-      response_format: { type: 'json_object' },
-      messages: [{ role: 'user', content: prompt }]
-    })
-  });
-
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error?.message || `API hatası (${res.status})`);
-  }
-
-  return data.choices?.[0]?.message?.content || '';
+  return callProviderJson({ provider: 'openai', apiKey, model, prompt: formatterPrompt });
 }
 
 async function searchMockProviders({ keywords = '', location = '', cleanTags = [] }) {
@@ -388,32 +372,18 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
       location,
       primaryTag
     });
-  } else if (detected.provider === 'anthropic') {
-    jsonText = await callAnthropic({
-      apiKey: resolvedKey,
-      model: detected.model,
-      researchPrompt,
+  } else {
+    const prompt = buildFormatterPrompt({
+      researchText: researchPrompt,
+      groundingSources: [],
       location,
       primaryTag
     });
-  } else if (detected.provider === 'groq') {
-    jsonText = await callOpenAICompatible({
-      endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+    jsonText = await callProviderJson({
+      provider: detected.provider,
       apiKey: resolvedKey,
       model: detected.model,
-      researchPrompt,
-      location,
-      primaryTag
-    });
-  } else if (detected.provider === 'openrouter') {
-    jsonText = await callOpenAICompatible({
-      endpoint: 'https://openrouter.ai/api/v1/chat/completions',
-      apiKey: resolvedKey,
-      model: detected.model,
-      researchPrompt,
-      location,
-      primaryTag,
-      extraHeaders: { 'HTTP-Referer': 'https://www.mobool.com', 'X-Title': 'Mobool Admin Agent' }
+      prompt
     });
   }
 
@@ -430,4 +400,248 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
   };
 }
 
-module.exports = { searchProvidersByRequest, detectProviderFromKey };
+// =====================================================================
+// AKILLI ETİKETLEME & YENİ ETİKET ÖNERİSİ (SALT OKUNUR)
+// =====================================================================
+
+const TR_STOP_WORDS = new Set([
+  've', 'veya', 'ile', 'için', 'bir', 'bu', 'şu', 'ben', 'biz', 'var', 'yok',
+  'acil', 'lazım', 'gerekiyor', 'istiyorum', 'arıyorum', 'yardım', 'lütfen',
+  'hemen', 'bugün', 'yarın', 'evde', 'evim', 'evime', 'işyerim', 'ofis',
+  'hizmet', 'hizmeti', 'usta', 'ustası', 'servis', 'servisi', 'firma',
+  'oldu', 'oluyor', 'yapacak', 'yaptırmak', 'ettirmek', 'bakacak', 'lazim'
+]);
+
+function textMatchesKeyword(textLower, kwLower) {
+  if (!kwLower) return false;
+  if (kwLower.length <= 3) {
+    const tokens = textLower.split(/[^a-zçğıöşü0-9]+/i).filter(Boolean);
+    return tokens.includes(kwLower);
+  }
+  return textLower.includes(kwLower);
+}
+
+function matchExistingTagsByRules(requestText, existingTags) {
+  const textLower = trLower(requestText);
+  if (!textLower) return [];
+
+  const matched = [];
+  for (const tagObj of existingTags) {
+    const name = String(tagObj.tag_name || '').replace(/^#/, '').trim();
+    if (!name) continue;
+    const keywords = Array.isArray(tagObj.keywords) ? tagObj.keywords : [];
+    const candidates = [trLower(name), ...keywords.map(trLower)].filter(Boolean);
+    if (candidates.some((kw) => textMatchesKeyword(textLower, kw))) {
+      matched.push(name);
+    }
+  }
+  return Array.from(new Set(matched)).slice(0, 3);
+}
+
+function capitalizeTr(word) {
+  if (!word) return '';
+  return word.charAt(0).toLocaleUpperCase('tr-TR') + word.slice(1);
+}
+
+function generateMockNewTags(requestText) {
+  const tokens = trLower(requestText)
+    .split(/[^a-zçğıöşü0-9]+/i)
+    .filter((w) => w.length >= 3 && !TR_STOP_WORDS.has(w));
+
+  const unique = Array.from(new Set(tokens));
+  const suggestions = [];
+
+  if (unique.length >= 2) {
+    suggestions.push({
+      tag_name: `${capitalizeTr(unique[0])} ${capitalizeTr(unique[1])}`,
+      keywords: unique.slice(0, 4),
+      reason: 'Talep metnindeki ana hizmet ifadesinden türetildi'
+    });
+  }
+  for (const w of unique.slice(0, 3)) {
+    const label = `${capitalizeTr(w)} Hizmeti`;
+    if (!suggestions.some((s) => trLower(s.tag_name) === trLower(label))) {
+      suggestions.push({
+        tag_name: label,
+        keywords: [w, `${w} ustası`, `${w} servisi`],
+        reason: `"${w}" kelimesi mevcut etiketlerde bulunmadı`
+      });
+    }
+    if (suggestions.length >= 3) break;
+  }
+
+  if (suggestions.length === 0) {
+    suggestions.push({
+      tag_name: 'Genel Teknik Destek',
+      keywords: ['teknik destek', 'onarım', 'bakım'],
+      reason: 'Mevcut etiketlerle eşleşme bulunamadı'
+    });
+  }
+
+  return suggestions.slice(0, 3);
+}
+
+function buildTaggingPrompt({ keywords, location, existingTags }) {
+  const existingLines = existingTags.length
+    ? existingTags
+        .map((t) => `- ${t.tag_name} (kelimeler: ${(t.keywords || []).join(', ') || '-'})`)
+        .join('\n')
+    : '(Sistemde henüz kayıtlı etiket yok)';
+
+  return [
+    'Sen bir hizmet pazaryeri taksonomi ve etiketleme uzmanısın.',
+    `Müşteri Talebi: "${keywords}"`,
+    location ? `Lokasyon: "${location}"` : '',
+    '',
+    'Sistemdeki MEVCUT Etiketler:',
+    existingLines,
+    '',
+    'GÖREV:',
+    '1) Önce talebi yukarıdaki MEVCUT etiketlerden biri (veya en fazla 2 tanesi) ile anlam olarak eşleştirip eşleştiremeyeceğine bak.',
+    '2) Mevcut etiketlerden uygun olan varsa "matchedTags" dizisine MEVCUT listedeki birebir adını yaz ve "suggestedNewTags" dizisini boş ([]) bırak.',
+    '3) Mevcut etiketlerin HİÇBİRİ bu talebi doğrudan karşılamıyorsa "matchedTags" boş ([]) bırak ve "suggestedNewTags" içine sisteme eklenebilecek 3 adet kısa, genel, Türkçe YENİ kategori etiketi öner (her biri için 3-5 adet küçük harfli eşleşme anahtar kelimesi ekle).',
+    '',
+    'Sadece geçerli JSON döndür:',
+    '{"matchedTags":["MevcutEtiketAdi"],"suggestedNewTags":[{"tag_name":"Yeni Etiket","keywords":["kelime1","kelime2","kelime3"],"reason":"Kısa gerekçe"}]}'
+  ].filter(Boolean).join('\n');
+}
+
+async function suggestOrMatchTags({ keywords = '', location = '', existingTags = [], apiKey = '' }) {
+  const cleanText = String(keywords || '').trim();
+  const normalizedExisting = (Array.isArray(existingTags) ? existingTags : [])
+    .map((t) => {
+      if (typeof t === 'string') return { tag_name: t.replace(/^#/, '').trim(), keywords: [] };
+      return {
+        tag_name: String(t?.tag_name || t?.name || '').replace(/^#/, '').trim(),
+        keywords: normalizeTags(t?.keywords || [])
+      };
+    })
+    .filter((t) => t.tag_name);
+
+  if (!cleanText) {
+    return {
+      mode: 'rule',
+      action: 'none',
+      matchedTags: [],
+      suggestedNewTags: []
+    };
+  }
+
+  // 1. Önce hızlı yerel kural eşleşmesi (mevcut etiketlerde birebir/kelime eşleşmesi varsa anında etiketle)
+  const ruleMatches = matchExistingTagsByRules(cleanText, normalizedExisting);
+  if (ruleMatches.length > 0) {
+    return {
+      mode: 'rule',
+      action: 'matched_existing',
+      matchedTags: ruleMatches,
+      suggestedNewTags: []
+    };
+  }
+
+  // 2. Kural eşleşmediyse API key varsa yapay zeka ile semantik kontrol + yeni etiket önerisi
+  const resolvedKey = String(
+    apiKey ||
+    process.env.AI_API_KEY ||
+    process.env.GEMINI_API_KEY ||
+    process.env.OPENAI_API_KEY ||
+    ''
+  ).trim();
+
+  const detected = detectProviderFromKey(resolvedKey);
+
+  if (detected.provider === 'mock') {
+    return {
+      mode: 'mock',
+      providerLabel: detected.label,
+      model: detected.model,
+      action: 'suggest_new',
+      matchedTags: [],
+      suggestedNewTags: generateMockNewTags(cleanText)
+    };
+  }
+
+  const prompt = buildTaggingPrompt({
+    keywords: cleanText,
+    location,
+    existingTags: normalizedExisting
+  });
+
+  const rawJson = await callProviderJson({
+    provider: detected.provider,
+    apiKey: resolvedKey,
+    model: detected.model,
+    prompt
+  });
+
+  const parsed = parseJsonSafely(rawJson);
+
+  // Mevcut etiket adlarını birebir doğrula (halüsinasyonla olmayan etiketi "mevcut" sayma)
+  const existingMap = new Map(normalizedExisting.map((t) => [trLower(t.tag_name), t.tag_name]));
+  const rawMatched = Array.isArray(parsed?.matchedTags) ? parsed.matchedTags : [];
+  const validMatched = [];
+  const extraNewFromMatched = [];
+
+  for (const m of rawMatched) {
+    const cleanName = String(m || '').replace(/^#/, '').trim();
+    if (!cleanName) continue;
+    const exact = existingMap.get(trLower(cleanName));
+    if (exact) {
+      validMatched.push(exact);
+    } else {
+      extraNewFromMatched.push({
+        tag_name: cleanName,
+        keywords: [trLower(cleanName)],
+        reason: 'AI önerisi'
+      });
+    }
+  }
+
+  const uniqueMatched = Array.from(new Set(validMatched)).slice(0, 3);
+  if (uniqueMatched.length > 0) {
+    return {
+      mode: 'live',
+      providerLabel: detected.label,
+      model: detected.model,
+      action: 'matched_existing',
+      matchedTags: uniqueMatched,
+      suggestedNewTags: []
+    };
+  }
+
+  const rawSuggestions = Array.isArray(parsed?.suggestedNewTags) ? parsed.suggestedNewTags : [];
+  const mergedSuggestions = [...rawSuggestions, ...extraNewFromMatched]
+    .map((item) => {
+      const name = String(item?.tag_name || item?.name || '').replace(/^#/, '').trim();
+      if (!name || existingMap.has(trLower(name))) return null;
+      const kws = normalizeTags(item?.keywords || []).map(trLower).filter(Boolean);
+      return {
+        tag_name: name,
+        keywords: kws.length ? Array.from(new Set(kws)).slice(0, 6) : [trLower(name)],
+        reason: String(item?.reason || 'Mevcut etiketlerde karşılığı bulunamadı').trim()
+      };
+    })
+    .filter(Boolean);
+
+  // Mükerrer önerileri temizle
+  const seen = new Set();
+  const uniqueSuggestions = [];
+  for (const s of mergedSuggestions) {
+    const k = trLower(s.tag_name);
+    if (!seen.has(k)) {
+      seen.add(k);
+      uniqueSuggestions.push(s);
+    }
+    if (uniqueSuggestions.length >= 3) break;
+  }
+
+  return {
+    mode: 'live',
+    providerLabel: detected.label,
+    model: detected.model,
+    action: 'suggest_new',
+    matchedTags: [],
+    suggestedNewTags: uniqueSuggestions.length ? uniqueSuggestions : generateMockNewTags(cleanText)
+  };
+}
+
+module.exports = { searchProvidersByRequest, suggestOrMatchTags, detectProviderFromKey };

@@ -1,5 +1,5 @@
 import TimeoutTracker from './TimeoutTracker';
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import axios from 'axios';
 import * as XLSX from 'xlsx';
 import useSWR from 'swr'; 
@@ -16,10 +16,19 @@ import { safeArray, safeString, safeLower, getKeywordMetrics, extractAddress, cl
 import ProviderDashboardAkanTalep from './ProviderDashboard_AkanTalep';
 import TrackerDashboardAkanTalep from './TrackerDashboard_AkanTalep';
 
-const APP_VERSION = 'v1.2.0';
+const APP_VERSION = 'v1.3.0';
 const AI_KEY_STORAGE = 'mobool_ai_api_key';
 const MAX_KEYWORD_CHARS = 1000;
 const MAX_KEYWORD_COUNT = 50;
+
+// SWR 5sn yenilemelerinde aynı talep için tekrar API çağrısı yapılmasını ve rate-limit'i önleyen önbellek + seri kuyruk
+const autoTagCache = new Map();
+let tagQueueChain = Promise.resolve();
+function enqueueTagTask(taskFn) {
+  const run = tagQueueChain.then(() => taskFn());
+  tagQueueChain = run.catch(() => {});
+  return run;
+}
 
 function detectAiProvider(rawKey) {
   const key = String(rawKey || '').trim();
@@ -45,7 +54,7 @@ function detectAiProvider(rawKey) {
     return {
       id: 'anthropic',
       label: 'Anthropic Claude',
-      model: 'claude-sonnet-5-5',
+      model: 'claude-sonnet-4-5',
       badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
       valid: true
     };
@@ -338,17 +347,136 @@ function WozAgentSearch({ req, activeTags, aiApiKey }) {
   );
 }
 
-// ⭐ ÇOKLU SEÇMELİ VE "ANINDA GÜNCELLENEN" TAG DROPDOWN İÇEREN WOZ KARTI ⭐
-const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTags, aiApiKey }) => {
+// ⭐ AKILLI ETİKETLEME + YENİ ETİKET ÖNERİSİ + ÇOKLU TAG DROPDOWN İÇEREN WOZ KARTI ⭐
+const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTags, tagsLoaded, aiApiKey }) => {
+  const { API_BASE } = useAuth();
   const [isAddingTag, setIsAddingTag] = useState(false);
   const [newTagText, setNewTagText] = useState('');
   const [loadingId, setLoadingId] = useState(null);
   
-  const [localTags, setLocalTags] = useState([]);
+  const [localTags, setLocalTags] = useState(() => safeArray(req.tags).map(t => String(t).replace('#', '')));
+
+  // Akıllı etiketleme ve yeni etiket önerisi state'leri
+  const [tagSuggestions, setTagSuggestions] = useState(() => autoTagCache.get(req.id)?.suggestedNewTags || []);
+  const [tagStatusMsg, setTagStatusMsg] = useState(() => autoTagCache.get(req.id)?.statusMsg || '');
+  const [tagError, setTagError] = useState(null);
+  const [tagAnalyzing, setTagAnalyzing] = useState(false);
+  const [creatingSuggestedTag, setCreatingSuggestedTag] = useState(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   useEffect(() => {
     setLocalTags(safeArray(req.tags).map(t => String(t).replace('#', '')));
   }, [req.tags]);
+
+  const runSmartTagging = useCallback(async (force = false) => {
+    if (!force && autoTagCache.has(req.id)) {
+      const cached = autoTagCache.get(req.id);
+      setTagSuggestions(cached.suggestedNewTags || []);
+      setTagStatusMsg(cached.statusMsg || '');
+      return;
+    }
+
+    if (mountedRef.current) {
+      setTagAnalyzing(true);
+      setTagError(null);
+    }
+
+    try {
+      const activeExistingTags = safeArray(availableTags)
+        .filter((t) => t && t.is_active !== false)
+        .map((t) => ({
+          tag_name: String(t.tag_name || t.name || t).replace(/^#/, '').trim(),
+          keywords: safeArray(t.keywords)
+        }))
+        .filter((t) => t.tag_name);
+
+      const headers = {};
+      if (aiApiKey && aiApiKey.trim()) {
+        headers['x-ai-api-key'] = aiApiKey.trim();
+      }
+
+      const res = await axios.post(
+        `${API_BASE}/agent/suggest-tags`,
+        {
+          keywords: req.raw_text || '',
+          location: extractAddress(req.location) || safeString(req.location),
+          existingTags: activeExistingTags
+        },
+        { headers }
+      );
+
+      const data = res.data || {};
+      const matched = safeArray(data.matchedTags).map((t) => String(t).replace(/^#/, '').trim()).filter(Boolean);
+      const suggested = safeArray(data.suggestedNewTags);
+
+      if (matched.length > 0) {
+        // Mevcut etiket bulundu -> talebi otomatik etiketle
+        for (const tagName of matched) {
+          await onAddTag(req.id, tagName, false);
+        }
+        const msg = `Mevcut etiketle otomatik eşleşti: ${matched.map((t) => `#${t}`).join(', ')}`;
+        autoTagCache.set(req.id, { suggestedNewTags: [], statusMsg: msg });
+        if (mountedRef.current) {
+          setLocalTags((prev) => Array.from(new Set([...prev, ...matched])));
+          setTagSuggestions([]);
+          setTagStatusMsg(msg);
+        }
+      } else {
+        // Mevcut etiketlerde karşılığı yok -> yeni etiket önerilerini göster
+        autoTagCache.set(req.id, { suggestedNewTags: suggested, statusMsg: '' });
+        if (mountedRef.current) {
+          setTagSuggestions(suggested);
+          setTagStatusMsg('');
+        }
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setTagError(err.response?.data?.error || err.message || 'Etiket analizi yapılamadı.');
+      }
+    } finally {
+      if (mountedRef.current) {
+        setTagAnalyzing(false);
+      }
+    }
+  }, [API_BASE, aiApiKey, availableTags, onAddTag, req.id, req.location, req.raw_text]);
+
+  // Etiketsiz talepler WOZ Havuzuna geldiğinde sırayla otomatik kontrol et
+  useEffect(() => {
+    if (!tagsLoaded) return;
+    if (localTags.length > 0) return;
+    if (autoTagCache.has(req.id)) return;
+
+    // Eşzamanlı tekrar çağrıyı önlemek için hemen rezerve et
+    autoTagCache.set(req.id, { suggestedNewTags: [], statusMsg: '' });
+    enqueueTagTask(() => runSmartTagging(true));
+  }, [tagsLoaded, localTags.length, req.id, runSmartTagging]);
+
+  // Admin önerilen yeni etikete tıkladığında: Etiketi oluştur + talebe ekle
+  const handleAcceptSuggestedTag = async (sug) => {
+    const tagStr = String(sug?.tag_name || '').replace(/^#/, '').trim();
+    if (!tagStr) return;
+
+    setCreatingSuggestedTag(tagStr);
+    try {
+      await onAddTag(req.id, tagStr, true, safeArray(sug.keywords));
+      setLocalTags((prev) => (prev.includes(tagStr) ? prev : [...prev, tagStr]));
+
+      const remaining = tagSuggestions.filter((item) => item.tag_name !== sug.tag_name);
+      const msg = `#${tagStr} oluşturuldu ve talebe eklendi.`;
+      setTagSuggestions(remaining);
+      setTagStatusMsg(msg);
+      autoTagCache.set(req.id, { suggestedNewTags: remaining, statusMsg: msg });
+    } catch (err) {
+      setTagError('Yeni etiket oluşturulurken hata oluştu.');
+    } finally {
+      setCreatingSuggestedTag(null);
+    }
+  };
 
   const handleToggleTag = async (tagStr) => {
     setLoadingId(tagStr);
@@ -417,11 +545,78 @@ const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTag
               ))}
             </div>
           )}
+
+          {/* OTOMATİK ETİKETLEME DURUMU VEYA YENİ ETİKET ÖNERİLERİ */}
+          {tagAnalyzing && (
+            <div className="flex items-center gap-1.5 text-[11px] text-blue-800 pt-1 font-medium">
+              <Loader2 size={12} className="animate-spin" />
+              <span>Etiketler taranıyor, eşleşme yoksa yeni etiket önerisi hazırlanıyor...</span>
+            </div>
+          )}
+
+          {tagStatusMsg && !tagAnalyzing && (
+            <div className="inline-flex items-center gap-1.5 text-[10px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-2 py-1 mt-1">
+              <Check size={11} />
+              <span>{tagStatusMsg}</span>
+            </div>
+          )}
+
+          {tagError && !tagAnalyzing && (
+            <div className="text-[10px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2 py-1 mt-1">
+              {tagError}
+            </div>
+          )}
+
+          {!tagAnalyzing && tagSuggestions.length > 0 && (
+            <div className="mt-2 p-2.5 bg-amber-50/70 border border-amber-200 rounded-xl space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-[10px] font-bold text-amber-900">
+                <span className="flex items-center gap-1">
+                  <Tag size={11} className="text-amber-700" />
+                  Mevcut etiketlerde bulunamadı — Yeni Etiket Önerileri (Tıkla → Oluştur & Talebe Ekle):
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {tagSuggestions.map((sug, idx) => {
+                  const isCreating = creatingSuggestedTag === sug.tag_name;
+                  const kwPreview = safeArray(sug.keywords).join(', ');
+                  return (
+                    <button
+                      key={`${req.id}-sug-${idx}`}
+                      type="button"
+                      disabled={Boolean(creatingSuggestedTag)}
+                      onClick={() => handleAcceptSuggestedTag(sug)}
+                      title={kwPreview ? `Eşleşme kelimeleri: ${kwPreview}` : sug.reason}
+                      className="px-2.5 py-1 bg-white hover:bg-blue-900 hover:text-white text-blue-950 border border-amber-300 hover:border-blue-900 rounded-lg text-[11px] font-bold transition flex items-center gap-1.5 cursor-pointer shadow-2xs disabled:opacity-50"
+                    >
+                      {isCreating ? <Loader2 size={11} className="animate-spin" /> : <Plus size={11} />}
+                      <span>#{sug.tag_name}</span>
+                      {kwPreview && (
+                        <span className="text-[9px] font-normal opacity-75 hidden sm:inline">
+                          ({safeArray(sug.keywords).slice(0, 2).join(', ')})
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
           
           <span className="text-[11px] text-neutral-500 block pt-1">👤 {cleanContact(req.contact_value)} | 📍 {extractAddress(req.location)}</span>
         </div>
 
         <div className="flex items-center gap-2 shrink-0 self-end sm:self-center mt-3 sm:mt-0 relative">
+          <button
+            type="button"
+            disabled={tagAnalyzing}
+            onClick={() => runSmartTagging(true)}
+            className="px-3 py-2 bg-blue-50 border border-blue-200 text-blue-900 hover:bg-blue-100 rounded-xl text-xs font-semibold shadow-xs transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            title="Mevcut etiketlerle eşleştir, yoksa yeni etiket öner"
+          >
+            {tagAnalyzing ? <Loader2 size={13} className="animate-spin" /> : <Tag size={13} />}
+            <span>Etiketle / Öner</span>
+          </button>
+
           <div className="relative">
             <button 
               onClick={(e) => { e.stopPropagation(); setIsAddingTag(!isAddingTag); }} 
@@ -537,12 +732,14 @@ export default function AdminDashboard() {
         localStorage.removeItem(AI_KEY_STORAGE);
       }
     } catch {}
+    autoTagCache.clear();
     setAiApiKey(trimmed);
     alert(trimmed ? `API anahtarı kaydedildi. Algılanan motor: ${check.label} (${check.model})` : 'API anahtarı temizlendi. Ajan Mock moda döndü.');
   };
 
   const handleClearAiKey = () => {
     try { localStorage.removeItem(AI_KEY_STORAGE); } catch {}
+    autoTagCache.clear();
     setAiApiKey('');
     setAiKeyDraft('');
   };
@@ -697,18 +894,22 @@ export default function AdminDashboard() {
     setWozAssignModalReq(req); setWozProviderSearch('');
   }, []);
 
-  const handleAddTagToWozRequest = useCallback(async (requestId, newTag, addToGlobalList = false) => {
+  const handleAddTagToWozRequest = useCallback(async (requestId, newTag, addToGlobalList = false, suggestedKeywords = []) => {
     try {
       if (addToGlobalList) {
+        const cleanKeywords = Array.isArray(suggestedKeywords) && suggestedKeywords.length > 0
+          ? Array.from(new Set([newTag.toLowerCase(), ...suggestedKeywords.map(k => String(k).trim().toLowerCase()).filter(Boolean)]))
+          : [newTag.toLowerCase()];
+
         await axios.post(`${API_BASE}/tags`, { 
           tag_name: newTag, 
-          keywords: [newTag.toLowerCase()], 
+          keywords: cleanKeywords, 
           is_active: true 
         }).catch(() => {});
-        mutateTags();
+        await mutateTags();
       }
       await axios.post(`${API_BASE}/requests/${requestId}/tags`, { tag: newTag }).catch(() => {});
-      mutatePending();
+      await mutatePending();
     } catch (err) {
       console.warn("API hazır değil (Tag Ekle):", err);
     }
@@ -1084,6 +1285,7 @@ export default function AdminDashboard() {
                   onAddTag={handleAddTagToWozRequest} 
                   onRemoveTag={handleRemoveTagFromWozRequest} 
                   availableTags={tags}
+                  tagsLoaded={Boolean(rawTags)}
                   aiApiKey={aiApiKey}
                 />
               ))
@@ -1509,7 +1711,7 @@ export default function AdminDashboard() {
             </div>
 
             <div className="text-[11px] text-neutral-500 font-mono bg-neutral-50 border border-neutral-200/80 rounded-lg px-3 py-2">
-              Desteklenen önekler: <strong>AIza</strong> → Gemini 2.5 Flash (Web Arama) | <strong>sk-</strong> → OpenAI GPT-5 Mini (Web Arama) | <strong>sk-ant-</strong> → Claude Sonnet 5.5 | <strong>sk-or-</strong> → OpenRouter | <strong>gsk_</strong> → Groq
+              Desteklenen önekler: <strong>AIza</strong> → Gemini 2.5 Flash (Web Arama) | <strong>sk-</strong> → OpenAI GPT-5 Mini (Web Arama) | <strong>sk-ant-</strong> → Claude Sonnet 4.5 | <strong>sk-or-</strong> → OpenRouter | <strong>gsk_</strong> → Groq
             </div>
           </div>
 
