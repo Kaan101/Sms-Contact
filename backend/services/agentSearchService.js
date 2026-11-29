@@ -1,7 +1,9 @@
 // backend/services/agentSearchService.js
 
 function normalizeTags(tags) {
-  if (Array.isArray(tags)) return tags.filter(Boolean).map((t) => String(t).replace(/^#/, '').trim());
+  if (Array.isArray(tags)) {
+    return tags.filter(Boolean).map((t) => String(t).replace(/^#/, '').trim());
+  }
   if (typeof tags === 'string') {
     return tags.split(',').map((t) => t.replace(/^#/, '').trim()).filter(Boolean);
   }
@@ -17,7 +19,7 @@ function detectProviderFromKey(rawKey = '') {
     return { provider: 'gemini', label: 'Google Gemini (Web Arama)', model: 'gemini-2.5-flash' };
   }
   if (key.startsWith('sk-ant-')) {
-    return { provider: 'anthropic', label: 'Anthropic Claude', model: 'claude-sonnet-5-5' };
+    return { provider: 'anthropic', label: 'Anthropic Claude', model: 'claude-sonnet-4-5' };
   }
   if (key.startsWith('sk-or-')) {
     return { provider: 'openrouter', label: 'OpenRouter', model: 'google/gemini-2.5-flash' };
@@ -31,81 +33,152 @@ function detectProviderFromKey(rawKey = '') {
   throw new Error('Desteklenmeyen API key formatı. Geçerli önekler: AIza..., sk-..., sk-ant-..., sk-or-..., gsk_...');
 }
 
-function buildSearchPrompt({ keywords, location, cleanTags }) {
-  const tagText = cleanTags.length ? cleanTags.join(', ') : 'Genel Hizmet';
-  const locText = location.trim() || 'Türkiye';
-  const kwText = keywords.trim() || tagText;
+// 1. AŞAMA PROMPT: JSON zorlamadan, chat ekranındaki gibi derin yerel web araması yap
+function buildResearchPrompt({ keywords, location, cleanTags }) {
+  const tagText = cleanTags.length ? cleanTags.join(', ') : '';
+  const locText = location.trim() || 'İstanbul, Türkiye';
+  const kwText = keywords.trim() || tagText || 'Teknik servis';
 
   return [
-    'Sen Türkiye hizmet sektörü için çalışan bir tedarikçi keşif ajanısın.',
-    `Müşteri Talebi / Anahtar Kelimeler: "${kwText}"`,
-    `Lokasyon: "${locText}"`,
-    `Etiketler: "${tagText}"`,
+    'Türkiye yerel hizmet piyasası için Google/web araması yaparak gerçek hizmet sağlayıcı bul.',
+    `Aranacak Lokasyon: ${locText}`,
+    `Müşteri Talebi / Anahtar Kelimeler: ${kwText}`,
+    tagText ? `Hizmet Etiketleri: ${tagText}` : '',
     '',
-    'GÖREV: Bu lokasyona ve hizmet etiketlerine en uygun TAM 4 adet gerçek hizmet sağlayıcı/firma öner.',
-    'KURALLAR:',
-    '- Sadece geçerli bir JSON nesnesi döndür; başka açıklama veya markdown metni ekleme.',
-    '- Telefon numarasını bulamıyorsan uydurma, "Webden doğrulanmalı" yaz.',
-    '- Çıktı şeması birebir şöyle olmalı:',
-    '{"results":[{"name":"Firma Adı","phone":"0216 ...","location":"İlçe, İl","matchedTag":"İlgili Etiket","source":"Kaynak/Web","reason":"Neden uygun (1 kısa cümle)"}]}'
+    'Arama Kuralları:',
+    `- "${locText}" bölgesinde (veya hemen yakın çevresinde) bu işi fiilen yapan TAM 4 adet gerçek ve aktif işletme/usta bul.`,
+    '- Gerçek işletme adı, mümkünse web sitesinde veya Google işletme kayıtlarında yer alan gerçek telefon numarası, açık ilçe/semt bilgisi ve kaynak bilgisini (web sitesi veya rehber adı) çıkar.',
+    '- Telefon numarasını arama sonuçlarında net göremiyorsan asla uydurma; "Webden doğrulanmalı" diye belirt.',
+    '- 4 işletmeyi madde madde, net bilgilerle yaz.'
+  ].filter(Boolean).join('\n');
+}
+
+// 2. AŞAMA PROMPT: Araştırma metnini bozulmayacak saf JSON'a çevir
+function buildFormatterPrompt({ researchText, groundingSources, location, primaryTag }) {
+  const sourcesBlock = groundingSources.length
+    ? `\nDoğrulanmış Web Kaynakları:\n${groundingSources.slice(0, 8).join('\n')}`
+    : '';
+
+  return [
+    'Aşağıdaki araştırma notlarından TAM 4 adet hizmet sağlayıcıyı geçerli JSON nesnesine dönüştür.',
+    'Sadece JSON döndür. Metin içinde çift tırnak kullanman gerekirse tek tırnak kullan.',
+    'Şema:',
+    '{"results":[{"name":"Firma Adı","phone":"Telefon veya Webden doğrulanmalı","location":"İlçe, İl","matchedTag":"İlgili Etiket","source":"Web sitesi veya kaynak adı","reason":"Neden uygun (maksimum 1 kısa cümle)"}]}',
+    '',
+    `Varsayılan Lokasyon: ${location || 'Belirtilen Bölge'}`,
+    `Varsayılan Etiket: ${primaryTag || 'Genel'}`,
+    '',
+    'Araştırma Notları:',
+    researchText,
+    sourcesBlock
   ].join('\n');
 }
 
-function extractJsonResults(rawText, fallbackLocation, fallbackTag) {
-  const cleaned = String(rawText || '')
+function parseJsonSafely(rawText) {
+  let cleaned = String(rawText || '')
     .replace(/```json/gi, '')
     .replace(/```/g, '')
     .trim();
 
   const firstBrace = cleaned.indexOf('{');
   const lastBrace = cleaned.lastIndexOf('}');
-  const jsonSlice = firstBrace !== -1 && lastBrace !== -1
-    ? cleaned.slice(firstBrace, lastBrace + 1)
-    : cleaned;
+  if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+    cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+  }
 
-  const parsed = JSON.parse(jsonSlice);
-  const list = Array.isArray(parsed) ? parsed : parsed.results;
+  // Olası grounding atıflarını ([1], [1, 2]) ve sondaki fazlalık virgülleri temizle
+  cleaned = cleaned
+    .replace(/([}\]])\s*\[\d+(?:\s*,\s*\d+)*\]/g, '$1')
+    .replace(/,\s*([}\]])/g, '$1');
 
+  return JSON.parse(cleaned);
+}
+
+function normalizeResults(parsed, fallbackLocation, fallbackTag) {
+  const list = Array.isArray(parsed) ? parsed : parsed?.results;
   if (!Array.isArray(list) || list.length === 0) {
     throw new Error('Model geçerli aday listesi döndürmedi.');
   }
 
   return list.slice(0, 4).map((item, idx) => ({
-    name: String(item.name || `Önerilen Firma ${idx + 1}`).trim(),
-    phone: String(item.phone || 'Webden doğrulanmalı').trim(),
-    location: String(item.location || fallbackLocation || 'Belirtilen Bölge').trim(),
-    matchedTag: String(item.matchedTag || fallbackTag || 'Genel').trim(),
-    source: String(item.source || 'AI_AGENT').trim(),
-    reason: String(item.reason || 'Talep ve lokasyon eşleşmesi').trim()
+    name: String(item?.name || `Önerilen Firma ${idx + 1}`).trim(),
+    phone: String(item?.phone || 'Webden doğrulanmalı').trim(),
+    location: String(item?.location || fallbackLocation || 'Belirtilen Bölge').trim(),
+    matchedTag: String(item?.matchedTag || fallbackTag || 'Genel').trim(),
+    source: String(item?.source || 'Web Arama').trim(),
+    reason: String(item?.reason || 'Talep ve lokasyon eşleşmesi').trim()
   }));
 }
 
-async function callGemini({ apiKey, model, prompt }) {
+// --- GEMINI (2 AŞAMALI: SEARCH GROUNDING -> NATIVE JSON) ---
+async function runGeminiTwoStep({ apiKey, model, researchPrompt, location, primaryTag }) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-  const res = await fetch(url, {
+
+  // 1. Aşama: Serbest web araması
+  const searchRes = await fetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'x-goog-api-key': apiKey
     },
     body: JSON.stringify({
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      contents: [{ role: 'user', parts: [{ text: researchPrompt }] }],
       tools: [{ google_search: {} }],
-      generationConfig: { temperature: 0.2 }
+      generationConfig: { temperature: 0.3 }
     })
   });
 
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error?.message || `Gemini API hatası (${res.status})`);
+  const searchData = await searchRes.json();
+  if (!searchRes.ok) {
+    throw new Error(searchData.error?.message || `Gemini arama hatası (${searchRes.status})`);
   }
 
-  const parts = data.candidates?.[0]?.content?.parts || [];
-  return parts.map((p) => p.text || '').join('\n');
+  const candidate = searchData.candidates?.[0];
+  const researchText = (candidate?.content?.parts || []).map((p) => p.text || '').join('\n').trim();
+  const chunks = candidate?.groundingMetadata?.groundingChunks || [];
+  const groundingSources = chunks
+    .map((c) => (c.web ? `${c.web.title || 'Kaynak'}: ${c.web.uri || ''}` : ''))
+    .filter(Boolean);
+
+  if (!researchText) {
+    throw new Error('Gemini web aramasından metin yanıtı dönmedi.');
+  }
+
+  // 2. Aşama: Native JSON modu ile hatasız yapılandırma
+  const formatterPrompt = buildFormatterPrompt({
+    researchText,
+    groundingSources,
+    location,
+    primaryTag
+  });
+
+  const formatRes = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey
+    },
+    body: JSON.stringify({
+      contents: [{ role: 'user', parts: [{ text: formatterPrompt }] }],
+      generationConfig: {
+        temperature: 0,
+        responseMimeType: 'application/json'
+      }
+    })
+  });
+
+  const formatData = await formatRes.json();
+  if (!formatRes.ok) {
+    throw new Error(formatData.error?.message || `Gemini JSON biçimlendirme hatası (${formatRes.status})`);
+  }
+
+  return (formatData.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('\n');
 }
 
-async function callOpenAI({ apiKey, model, prompt }) {
-  const res = await fetch('https://api.openai.com/v1/responses', {
+// --- OPENAI (2 AŞAMALI: WEB SEARCH -> JSON_OBJECT) ---
+async function runOpenAITwoStep({ apiKey, model, researchPrompt, location, primaryTag }) {
+  // 1. Aşama: Web araması
+  const searchRes = await fetch('https://api.openai.com/v1/responses', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -114,27 +187,63 @@ async function callOpenAI({ apiKey, model, prompt }) {
     body: JSON.stringify({
       model,
       tools: [{ type: 'web_search' }],
-      input: prompt
+      input: researchPrompt
     })
   });
 
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error?.message || `OpenAI API hatası (${res.status})`);
+  const searchData = await searchRes.json();
+  if (!searchRes.ok) {
+    throw new Error(searchData.error?.message || `OpenAI arama hatası (${searchRes.status})`);
   }
 
-  if (data.output_text) return data.output_text;
-
-  const chunks = [];
-  for (const item of data.output || []) {
-    for (const part of item.content || []) {
-      if (part.text) chunks.push(part.text);
+  let researchText = searchData.output_text || '';
+  if (!researchText) {
+    const chunks = [];
+    for (const item of searchData.output || []) {
+      for (const part of item.content || []) {
+        if (part.text) chunks.push(part.text);
+      }
     }
+    researchText = chunks.join('\n').trim();
   }
-  return chunks.join('\n');
+
+  // 2. Aşama: JSON nesnesi garantisi
+  const formatterPrompt = buildFormatterPrompt({
+    researchText,
+    groundingSources: [],
+    location,
+    primaryTag
+  });
+
+  const formatRes = await fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`
+    },
+    body: JSON.stringify({
+      model,
+      response_format: { type: 'json_object' },
+      messages: [{ role: 'user', content: formatterPrompt }]
+    })
+  });
+
+  const formatData = await formatRes.json();
+  if (!formatRes.ok) {
+    throw new Error(formatData.error?.message || `OpenAI JSON biçimlendirme hatası (${formatRes.status})`);
+  }
+
+  return formatData.choices?.[0]?.message?.content || '';
 }
 
-async function callAnthropic({ apiKey, model, prompt }) {
+async function callAnthropic({ apiKey, model, researchPrompt, location, primaryTag }) {
+  const prompt = buildFormatterPrompt({
+    researchText: researchPrompt,
+    groundingSources: [],
+    location,
+    primaryTag
+  });
+
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
@@ -160,7 +269,14 @@ async function callAnthropic({ apiKey, model, prompt }) {
     .join('\n');
 }
 
-async function callOpenAICompatible({ endpoint, apiKey, model, prompt, extraHeaders = {} }) {
+async function callOpenAICompatible({ endpoint, apiKey, model, researchPrompt, location, primaryTag, extraHeaders = {} }) {
+  const prompt = buildFormatterPrompt({
+    researchText: researchPrompt,
+    groundingSources: [],
+    location,
+    primaryTag
+  });
+
   const res = await fetch(endpoint, {
     method: 'POST',
     headers: {
@@ -171,6 +287,7 @@ async function callOpenAICompatible({ endpoint, apiKey, model, prompt, extraHead
     body: JSON.stringify({
       model,
       temperature: 0.2,
+      response_format: { type: 'json_object' },
       messages: [{ role: 'user', content: prompt }]
     })
   });
@@ -228,6 +345,7 @@ async function searchMockProviders({ keywords = '', location = '', cleanTags = [
 
 async function searchProvidersByRequest({ keywords = '', location = '', tags = [], apiKey = '' }) {
   const cleanTags = normalizeTags(tags);
+  const primaryTag = cleanTags[0] || 'Genel';
   const resolvedKey = String(
     apiKey ||
     process.env.AI_API_KEY ||
@@ -237,6 +355,7 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
   ).trim();
 
   const detected = detectProviderFromKey(resolvedKey);
+  console.log(`[AGENT SEARCH] provider=${detected.provider} loc="${location}" tags=[${cleanTags.join(',')}] kw="${String(keywords).slice(0, 50)}"`);
 
   if (detected.provider === 'mock') {
     const results = await searchMockProviders({ keywords, location, cleanTags });
@@ -250,33 +369,56 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
     };
   }
 
-  const prompt = buildSearchPrompt({ keywords, location, cleanTags });
-  let rawText = '';
+  const researchPrompt = buildResearchPrompt({ keywords, location, cleanTags });
+  let jsonText = '';
 
   if (detected.provider === 'gemini') {
-    rawText = await callGemini({ apiKey: resolvedKey, model: detected.model, prompt });
+    jsonText = await runGeminiTwoStep({
+      apiKey: resolvedKey,
+      model: detected.model,
+      researchPrompt,
+      location,
+      primaryTag
+    });
   } else if (detected.provider === 'openai') {
-    rawText = await callOpenAI({ apiKey: resolvedKey, model: detected.model, prompt });
+    jsonText = await runOpenAITwoStep({
+      apiKey: resolvedKey,
+      model: detected.model,
+      researchPrompt,
+      location,
+      primaryTag
+    });
   } else if (detected.provider === 'anthropic') {
-    rawText = await callAnthropic({ apiKey: resolvedKey, model: detected.model, prompt });
+    jsonText = await callAnthropic({
+      apiKey: resolvedKey,
+      model: detected.model,
+      researchPrompt,
+      location,
+      primaryTag
+    });
   } else if (detected.provider === 'groq') {
-    rawText = await callOpenAICompatible({
+    jsonText = await callOpenAICompatible({
       endpoint: 'https://api.groq.com/openai/v1/chat/completions',
       apiKey: resolvedKey,
       model: detected.model,
-      prompt
+      researchPrompt,
+      location,
+      primaryTag
     });
   } else if (detected.provider === 'openrouter') {
-    rawText = await callOpenAICompatible({
+    jsonText = await callOpenAICompatible({
       endpoint: 'https://openrouter.ai/api/v1/chat/completions',
       apiKey: resolvedKey,
       model: detected.model,
-      prompt,
+      researchPrompt,
+      location,
+      primaryTag,
       extraHeaders: { 'HTTP-Referer': 'https://www.mobool.com', 'X-Title': 'Mobool Admin Agent' }
     });
   }
 
-  const results = extractJsonResults(rawText, location, cleanTags[0]);
+  const parsed = parseJsonSafely(jsonText);
+  const results = normalizeResults(parsed, location, primaryTag);
 
   return {
     mode: 'live',
