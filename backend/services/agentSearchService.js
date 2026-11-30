@@ -39,7 +39,7 @@ function detectProviderFromKey(rawKey = '') {
 }
 
 // =====================================================================
-// GSM (05XX) DOĞRULAMA & WEB SİTESİNDEN CEP TELEFONU / E-POSTA KAZIMA
+// GSM (05XX) + SABİT HAT + E-POSTA DOĞRULAMA & WEB KAZIMA
 // =====================================================================
 
 const EMAIL_BLACKLIST = [
@@ -72,12 +72,38 @@ function formatMobilePhone(raw) {
   return `0${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 8)} ${digits.slice(8, 10)}`;
 }
 
+function formatLandlinePhone(raw) {
+  const str = String(raw || '').trim();
+  if (!str || /doğrulan|belirtilmedi|bulunamadı|yok|unknown/i.test(str)) return '';
+  let digits = str.replace(/\D/g, '');
+
+  if (digits.startsWith('0090') && digits.length === 14) digits = digits.slice(4);
+  else if (digits.startsWith('90') && digits.length === 12) digits = digits.slice(2);
+  else if (digits.startsWith('0') && digits.length === 11) digits = digits.slice(1);
+
+  if (/^(\d)\1{6,}$/.test(digits) || /000000/.test(digits)) return '';
+
+  if (/^444\d{4}$/.test(digits)) {
+    return `444 ${digits.slice(3, 4)} ${digits.slice(4, 7)}`;
+  }
+  if (/^[2348]\d{9}$/.test(digits)) {
+    return `0${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 8)} ${digits.slice(8, 10)}`;
+  }
+
+  return '';
+}
+
 function isValidScrapedEmail(raw) {
   const str = String(raw || '').trim().toLowerCase();
   if (!str || /doğrulan|belirtilmedi|bulunamadı|yok|unknown/i.test(str)) return false;
   if (!/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/.test(str)) return false;
   if (/\.(png|jpg|jpeg|gif|svg|webp|css|js|ico|woff2?)$/i.test(str)) return false;
   return !EMAIL_BLACKLIST.some((bad) => str.includes(bad));
+}
+
+function cleanOptionalEmail(raw) {
+  const str = String(raw || '').trim().toLowerCase();
+  return isValidScrapedEmail(str) ? str : '';
 }
 
 function normalizeWebsiteUrl(raw) {
@@ -89,10 +115,10 @@ function normalizeWebsiteUrl(raw) {
 }
 
 function extractContactsFromHtml(html) {
-  const result = { phone: '', email: '' };
+  const result = { phone: '', landline: '', email: '' };
   if (!html) return result;
 
-  // E-posta çıkarımı (mailto: -> sayfa metni)
+  // 1) E-posta çıkarımı (mailto: -> sayfa metni)
   const mailtoMatches = [...html.matchAll(/mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/gi)];
   for (const m of mailtoMatches) {
     const candidate = decodeURIComponent(m[1] || '').trim().toLowerCase();
@@ -114,7 +140,7 @@ function extractContactsFromHtml(html) {
     }
   }
 
-  // 1) WhatsApp bağlantılarından (wa.me / api.whatsapp.com) GSM numarası çek
+  // 2) WhatsApp bağlantılarından GSM numarası çek
   const waMatches = [
     ...html.matchAll(/(?:wa\.me\/|whatsapp\.com\/send\?[^"']*?phone=)(\+?[\d\s()-]{10,16})/gi)
   ];
@@ -126,34 +152,56 @@ function extractContactsFromHtml(html) {
     }
   }
 
-  // 2) tel: bağlantılarından yalnızca cep telefonu (05xx) çek
-  if (!result.phone) {
-    const telMatches = [...html.matchAll(/href=["']tel:([^"']+)["']/gi)];
-    for (const m of telMatches) {
-      const candidate = decodeURIComponent(m[1] || '').replace(/[^\d+\s()-]/g, '').trim();
-      const formatted = formatMobilePhone(candidate);
-      if (formatted) {
-        result.phone = formatted;
-        break;
-      }
+  // 3) tel: bağlantılarından hem cep (05xx) hem sabit hat çek
+  const telMatches = [...html.matchAll(/href=["']tel:([^"']+)["']/gi)];
+  for (const m of telMatches) {
+    const candidate = decodeURIComponent(m[1] || '').replace(/[^\d+\s()-]/g, '').trim();
+    if (!result.phone) {
+      const mob = formatMobilePhone(candidate);
+      if (mob) result.phone = mob;
     }
+    if (!result.landline) {
+      const fix = formatLandlinePhone(candidate);
+      if (fix) result.landline = fix;
+    }
+    if (result.phone && result.landline) break;
   }
 
-  // 3) Sayfa metninde yalnızca Türkiye GSM (05xx / +90 5xx) desenlerini tara
-  if (!result.phone) {
+  // 4) Sayfa metninde eksik kalan cep telefonu veya sabit hattı tara
+  if (!result.phone || !result.landline) {
     const plainText = html
       .replace(/<script[\s\S]*?<\/script>/gi, ' ')
       .replace(/<style[\s\S]*?<\/style>/gi, ' ')
       .replace(/<[^>]+>/g, ' ');
 
-    const gsmMatches = [
-      ...plainText.matchAll(/(?:\+90|0090|0)?\s*\(?\s*5\d{2}\s*\)?[\s.-]*\d{3}[\s.-]*\d{2}[\s.-]*\d{2}/g)
-    ];
-    for (const m of gsmMatches) {
-      const formatted = formatMobilePhone(m[0]);
-      if (formatted) {
-        result.phone = formatted;
-        break;
+    if (!result.phone) {
+      const gsmMatches = [
+        ...plainText.matchAll(/(?:\+90|0090|0)?\s*\(?\s*5\d{2}\s*\)?[\s.-]*\d{3}[\s.-]*\d{2}[\s.-]*\d{2}/g)
+      ];
+      for (const m of gsmMatches) {
+        const formatted = formatMobilePhone(m[0]);
+        if (formatted) {
+          result.phone = formatted;
+          break;
+        }
+      }
+    }
+
+    if (!result.landline) {
+      const landlinePatterns = [
+        /(?:\+90|0090|0)\s*\(?\s*[2348]\d{2}\s*\)?[\s.-]*\d{3}[\s.-]*\d{2}[\s.-]*\d{2}/g,
+        /\b444[\s.-]*\d[\s.-]*\d{3}\b/g
+      ];
+      for (const pattern of landlinePatterns) {
+        const matches = [...plainText.matchAll(pattern)];
+        for (const m of matches) {
+          const formatted = formatLandlinePhone(m[0]);
+          if (formatted) {
+            result.landline = formatted;
+            break;
+          }
+        }
+        if (result.landline) break;
       }
     }
   }
@@ -211,33 +259,39 @@ async function fetchHtmlWithTimeout(url, timeoutMs = 3500) {
 
 async function enrichCandidateContacts(item) {
   const validMobile = formatMobilePhone(item.phone);
-  const hasEmail = isValidScrapedEmail(item.email);
+  const validLandline = formatLandlinePhone(item.landline) || (!validMobile ? formatLandlinePhone(item.phone) : '');
+  const validEmail = cleanOptionalEmail(item.email);
   const website = normalizeWebsiteUrl(item.website || item.source);
 
-  if (!website || (validMobile && hasEmail)) {
+  if (!website || (validMobile && validLandline && validEmail)) {
     return {
       ...item,
       phone: validMobile,
+      landline: validLandline,
+      email: validEmail,
       website: website || item.website || ''
     };
   }
 
   let phone = validMobile;
-  let email = hasEmail ? item.email : '';
+  let landline = validLandline;
+  let email = validEmail;
 
   const homeHtml = await fetchHtmlWithTimeout(website, 3000);
   if (homeHtml) {
     const homeContacts = extractContactsFromHtml(homeHtml);
     if (!phone && homeContacts.phone) phone = homeContacts.phone;
+    if (!landline && homeContacts.landline) landline = homeContacts.landline;
     if (!email && homeContacts.email) email = homeContacts.email;
 
-    if (!phone || !email) {
+    if (!phone || !landline || !email) {
       const contactUrl = findContactPageUrl(homeHtml, website);
       if (contactUrl && contactUrl !== website) {
         const contactHtml = await fetchHtmlWithTimeout(contactUrl, 3000);
         if (contactHtml) {
           const contactPageData = extractContactsFromHtml(contactHtml);
           if (!phone && contactPageData.phone) phone = contactPageData.phone;
+          if (!landline && contactPageData.landline) landline = contactPageData.landline;
           if (!email && contactPageData.email) email = contactPageData.email;
         }
       }
@@ -247,13 +301,14 @@ async function enrichCandidateContacts(item) {
   return {
     ...item,
     phone: formatMobilePhone(phone),
-    email: email || 'Webden doğrulanmalı',
+    landline: formatLandlinePhone(landline),
+    email: cleanOptionalEmail(email),
     website
   };
 }
 
 // =====================================================================
-// 1. VE 2. AŞAMA PROMPTLAR (LOKASYON ÖNCELİKLİ + SADECE CEP TELEFONU)
+// 1. VE 2. AŞAMA PROMPTLAR (LOKASYON ÖNCELİKLİ + CEP ZORUNLU + TÜM KONTAKLAR)
 // =====================================================================
 
 function buildResearchPrompt({ keywords, location, cleanTags, broaden = false }) {
@@ -266,23 +321,24 @@ function buildResearchPrompt({ keywords, location, cleanTags, broaden = false })
     : `- ÖNCELİKLE "${locText}" lokasyonunda bu işi yapan gerçek işletmeleri ara. Bu lokasyonda cep telefonu açıkça yayınlanmış en az 6 işletme bulamazsan, en yakından uzağa doğru (komşu ilçeler -> aynı il -> yakın çevre iller) genişleyerek 6 ila 8 adet işletme listele.`;
 
   return [
-    'Türkiye hizmet piyasası için Google/web araması yaparak gerçek hizmet sağlayıcılar ve DOĞRUDAN CEP TELEFONU (GSM) BİLGİLERİNİ bul.',
+    'Türkiye hizmet piyasası için Google/web araması yaparak gerçek hizmet sağlayıcılar ve DOĞRUDAN İLETİŞİM BİLGİLERİNİ bul.',
     `Hedef Lokasyon: ${locText}`,
     `Müşteri Talebi / Anahtar Kelimeler: ${kwText}`,
     tagText ? `Hizmet Etiketleri: ${tagText}` : '',
     '',
     'Kesin Kurallar:',
     proximityRule,
-    '- ZORUNLU KRİTER: SADECE gerçek Türkiye CEP TELEFONU / GSM / WhatsApp numarası (05xx veya +90 5xx ile başlayan; 053x, 054x, 055x, 050x vb.) bulunan işletmeleri ve ustaları listele.',
-    '- SABİT HAT (0212, 0216, 0312, 0232 vb.), 0850 ve 444 çağrı merkezi numaralarını KESİNLİKLE kabul etme; yalnızca sabit hattı olan firmaları listeye alma.',
-    '- Cep telefonu numarasını ASLA uydurma; arama sonuçlarında veya iletişim/WhatsApp sayfasında açıkça yer alan GSM numarasını yaz.',
+    '- ZORUNLU KRİTER: SADECE gerçek Türkiye CEP TELEFONU / GSM / WhatsApp numarası (05xx veya +90 5xx ile başlayan) bulunan işletmeleri ve ustaları listele.',
+    '- Yalnızca sabit hattı olan firmaları listeye alma; ancak cep telefonu olan bir işletmenin ayrıca sabit/normal telefonu (0212, 0216, 0850, 444 vb.), e-posta adresi ve web sitesi varsa bunları da mutlaka çıkar.',
+    '- Bulamadığın hiçbir bilgiyi uydurma, sadece boş bırak.',
     '- Listeyi hedef lokasyona EN YAKINDAN EN UZAĞA doğru sırala.',
     '- Her işletme için şu bilgileri çıkar:',
     '  1) Gerçek Firma / Usta Adı',
-    '  2) Doğrulanmış Cep Telefonu (05xx - Zorunlu)',
-    '  3) E-posta Adresi (varsa; yoksa "Webden doğrulanmalı")',
-    '  4) Resmi Web Sitesi URL (https://...)',
-    '  5) Açık İlçe / İl bilgisi ve hedef lokasyona yakınlık + uygunluk sebebi'
+    '  2) Cep Telefonu (05xx - Zorunlu)',
+    '  3) Normal / Sabit Telefon (varsa; 02xx, 03xx, 04xx, 0850, 444)',
+    '  4) E-posta Adresi (varsa)',
+    '  5) Resmi Web Sitesi URL (varsa; https://...)',
+    '  6) Açık İlçe / İl bilgisi ve hedef lokasyona yakınlık + uygunluk sebebi'
   ].filter(Boolean).join('\n');
 }
 
@@ -294,9 +350,9 @@ function buildFormatterPrompt({ researchText, groundingSources, location, primar
   return [
     'Aşağıdaki araştırma notlarından CEP TELEFONU (05xx / +90 5xx) bulunan EN FAZLA 8 adet hizmet sağlayıcıyı, hedef lokasyona en yakından en uzağa sıralı şekilde geçerli JSON nesnesine dönüştür.',
     'Sadece JSON döndür. Metin içinde çift tırnak kullanman gerekirse tek tırnak kullan.',
-    'Sabit hat (02xx, 03xx, 04xx, 0850, 444) numaralarını phone alanına YAZMA; cep telefonu yoksa phone alanını boş string ("") bırak.',
+    'Cep telefonunu "phone" alanına, varsa normal/sabit telefonu (02xx, 03xx, 04xx, 0850, 444) "landline" alanına yaz. Bulunmayan alanlar için boş string ("") yaz, asla uyarı metni ekleme.',
     'Şema:',
-    '{"results":[{"name":"Firma Adı","phone":"05xx xxx xx xx","email":"E-posta veya Webden doğrulanmalı","website":"https://... veya boş string","location":"İlçe, İl","matchedTag":"İlgili Etiket","source":"Web sitesi adı veya rehber","reason":"Yakınlık ve neden uygun (maksimum 1 kısa cümle)"}]}',
+    '{"results":[{"name":"Firma Adı","phone":"05xx xxx xx xx","landline":"02xx xxx xx xx veya boş string","email":"info@... veya boş string","website":"https://... veya boş string","location":"İlçe, İl","matchedTag":"İlgili Etiket","source":"Web sitesi adı veya rehber","reason":"Yakınlık ve neden uygun (maksimum 1 kısa cümle)"}]}',
     '',
     `Hedef Lokasyon: ${location || 'Belirtilen Bölge'}`,
     `Varsayılan Etiket: ${primaryTag || 'Genel'}`,
@@ -335,7 +391,8 @@ function normalizeResults(parsed, fallbackLocation, fallbackTag, maxItems = 8) {
   return list.slice(0, maxItems).map((item, idx) => ({
     name: String(item?.name || `Önerilen Firma ${idx + 1}`).trim(),
     phone: String(item?.phone || '').trim(),
-    email: String(item?.email || 'Webden doğrulanmalı').trim(),
+    landline: formatLandlinePhone(item?.landline || ''),
+    email: cleanOptionalEmail(item?.email || ''),
     website: normalizeWebsiteUrl(item?.website || ''),
     location: String(item?.location || fallbackLocation || 'Belirtilen Bölge').trim(),
     matchedTag: String(item?.matchedTag || fallbackTag || 'Genel').trim(),
@@ -548,6 +605,7 @@ async function searchMockProviders({ keywords = '', location = '', cleanTags = [
     {
       name: `${cleanLocation} Merkez ${primaryTag}`,
       phone: '0532 000 01 01',
+      landline: '0212 000 01 01',
       email: 'info@merkezservis.example.com',
       website: 'https://merkezservis.example.com',
       location: cleanLocation,
@@ -558,6 +616,7 @@ async function searchMockProviders({ keywords = '', location = '', cleanTags = [
     {
       name: `Hızlı Müdahale ${primaryTag} Ekibi`,
       phone: '0533 000 02 02',
+      landline: '0216 000 02 02',
       email: 'destek@hizlimudahale.example.com',
       website: 'https://hizlimudahale.example.com',
       location: `${cleanLocation} Çevresi`,
@@ -568,6 +627,7 @@ async function searchMockProviders({ keywords = '', location = '', cleanTags = [
     {
       name: `ProTeknik ${primaryTag} & Onarım`,
       phone: '0542 000 03 03',
+      landline: '0850 000 03 03',
       email: 'iletisim@proteknik.example.com',
       website: 'https://proteknik.example.com',
       location: cleanLocation,
@@ -578,6 +638,7 @@ async function searchMockProviders({ keywords = '', location = '', cleanTags = [
     {
       name: `7/24 ${cleanLocation} Uzman Servis`,
       phone: '0555 000 04 04',
+      landline: '',
       email: 'servis@uzman724.example.com',
       website: 'https://uzman724.example.com',
       location: cleanLocation,
@@ -677,16 +738,22 @@ async function runLiveSearchPass({ detected, resolvedKey, keywords, location, cl
     groundingChunks
   );
 
-  // Eksik cep telefonu / e-posta bilgilerini firmanın kendi web sitesi ve /iletisim sayfasından paralel tamamla
+  // Eksik cep telefonu, sabit hat ve e-posta bilgilerini firmanın web sitesinden paralel tamamla
   const enrichedSettled = await Promise.allSettled(
     baseResults.map((item) => enrichCandidateContacts(item))
   );
   const enriched = enrichedSettled.map((res, idx) => (res.status === 'fulfilled' ? res.value : baseResults[idx]));
 
-  // Mutlaka geçerli cep telefonu (05xx) olanları tut ve standart biçime getir
+  // Mutlaka geçerli cep telefonu (05xx) olanları tut; varsa sabit hat, e-posta ve web adresini ekle
   return enriched
     .filter((item) => isValidMobilePhone(item.phone))
-    .map((item) => ({ ...item, phone: formatMobilePhone(item.phone) }));
+    .map((item) => ({
+      ...item,
+      phone: formatMobilePhone(item.phone),
+      landline: formatLandlinePhone(item.landline),
+      email: cleanOptionalEmail(item.email),
+      website: normalizeWebsiteUrl(item.website)
+    }));
 }
 
 async function searchProvidersByRequest({ keywords = '', location = '', tags = [], apiKey = '' }) {
@@ -1179,13 +1246,13 @@ async function saveOrUpdateProvider({ candidate, request }) {
 
   const name = String(candidate.name || 'AI Önerilen Sağlayıcı').trim();
   const normalizedPhone = normalizePhone10(candidate.phone);
+  const validLandline = formatLandlinePhone(candidate.landline);
   const validEmail = isRealEmail(candidate.email) ? String(candidate.email).trim().toLowerCase() : null;
   const location = String(candidate.location || request?.location || '').trim();
   const { city, district } = parseCityDistrict(location);
   const sourceText = String(candidate.source || 'AI_AGENT').trim();
   const reasonText = String(candidate.reason || '').trim();
 
-  // Talepteki tüm anahtar kelimeler + etiketler + matchedTag birleştirilir
   const requestKeywords = extractRequestKeywords(request);
   const mergedKeywords = cleanStringArray([
     candidate.matchedTag,
@@ -1306,6 +1373,7 @@ async function saveOrUpdateProvider({ candidate, request }) {
   if (schema.has('description')) {
     const descParts = [
       reasonText,
+      validLandline ? `Sabit Tel: ${validLandline}` : '',
       candidate.website ? `Web: ${candidate.website}` : '',
       sourceText ? `Kaynak: ${sourceText}` : ''
     ].filter(Boolean);
@@ -1655,7 +1723,6 @@ async function reviseOfferAndReturnToPool({
       throw err;
     }
 
-    // 1) Yeni teklif şartlarını request_provider_details tablosuna kaydet/güncelle
     await client.query(
       `INSERT INTO request_provider_details (
          request_id, provider_id, provider_budget, provider_currency,
@@ -1672,7 +1739,6 @@ async function reviseOfferAndReturnToPool({
       [reqId, provId, parsedBudget, providerCurrency || 'TRY', cleanTargetDate, cleanDesc || null]
     );
 
-    // 2) Sağlayıcıyı havuz/sıra tablosunda (request_interests) WAITING olarak tut
     if (interestsSchema.size > 0) {
       const existingInterest = await client.query(
         'SELECT id FROM request_interests WHERE request_id = $1 AND provider_id = $2 LIMIT 1',
@@ -1694,7 +1760,6 @@ async function reviseOfferAndReturnToPool({
       }
     }
 
-    // 3) Talebi bir önceki statüye (POOL) döndür ve seçili sağlayıcı atamasını kaldır
     const reqSet = ["status = 'POOL'"];
     if (requestsSchema.has('matched_provider_id')) reqSet.push('matched_provider_id = NULL');
     if (requestsSchema.has('provider_id')) reqSet.push('provider_id = NULL');

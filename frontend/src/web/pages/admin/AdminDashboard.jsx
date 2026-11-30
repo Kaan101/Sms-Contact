@@ -424,13 +424,22 @@ function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewPr
                         </span>
                       </div>
 
-                      <div className="flex flex-col gap-0.5 text-[11px] font-mono pt-0.5">
-                        <span className="text-blue-900 font-semibold">
-                          📞 {draft.phone || 'Webden doğrulanmalı'}
-                        </span>
-                        <span className="text-neutral-700 truncate">
-                          ✉️ {draft.email || 'Webden doğrulanmalı'}
-                        </span>
+                     <div className="flex flex-col gap-0.5 text-[11px] font-mono pt-0.5">
+                        {draft.phone && (
+                          <span className="text-blue-900 font-semibold">
+                            📱 {draft.phone}
+                          </span>
+                        )}
+                        {item.landline && (
+                          <span className="text-neutral-700">
+                            ☎️ {item.landline}
+                          </span>
+                        )}
+                        {draft.email && (
+                          <span className="text-neutral-700 truncate">
+                            ✉️ {draft.email}
+                          </span>
+                        )}
                         {item.website && (
                           <a
                             href={item.website}
