@@ -52,7 +52,9 @@ function isValidPhone(raw) {
   const str = String(raw || '').trim();
   if (!str || /doğrulan|belirtilmedi|bulunamadı|yok|unknown/i.test(str)) return false;
   const digits = str.replace(/\D/g, '');
-  return digits.length >= 7 && digits.length <= 14;
+  if (digits.length < 7 || digits.length > 14) return false;
+  if (/^(\d)\1{6,}$/.test(digits) || /000000/.test(digits)) return false;
+  return true;
 }
 
 function isValidScrapedEmail(raw) {
