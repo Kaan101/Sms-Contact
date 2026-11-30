@@ -1,11 +1,12 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import axios from 'axios';
 import useSWR from 'swr';
 import { 
   Briefcase, CheckCircle2, Clock, MapPin, Phone, MessageSquare, 
   Send, Sparkles, AlertCircle, Timer, Star, Check, X, RefreshCw,
   Folder, Calendar, DollarSign, FileText, ChevronDown, ChevronUp, Loader2,
-  User, Award, ShieldCheck, Tag, ArrowRight, AlignLeft, PhoneCall, MessageCircle
+  User, Award, ShieldCheck, Tag, ArrowRight, AlignLeft, PhoneCall, MessageCircle,
+  Edit3, Plus
 } from 'lucide-react';
 import { useAuth } from '../../../core/context/AuthContext';
 import { 
@@ -15,6 +16,443 @@ import {
 import CustomListsManager from '../../components/common/CustomListsManager';
 
 const fetcher = (url) => axios.get(url).then(res => res.data);
+
+const ALL_CHANNELS = ['PHONE', 'SMS', 'WHATSAPP', 'EMAIL'];
+const MAX_KEYWORDS = 50;
+
+function ProviderEditModal({ isOpen, onClose, provider, sessionPhone, API_BASE, onSaved }) {
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+  const [successMsg, setSuccessMsg] = useState('');
+  const [availableTags, setAvailableTags] = useState([]);
+  const [newKeywordInput, setNewKeywordInput] = useState('');
+
+  const [form, setForm] = useState({
+    id: null,
+    name: '',
+    phone: '',
+    email: '',
+    service_keywords: [],
+    tags: [],
+    communication_channels: ['PHONE', 'SMS', 'WHATSAPP', 'EMAIL'],
+    city: '',
+    district: '',
+    address: '',
+    description: ''
+  });
+
+  const loadProfileAndTags = useCallback(async () => {
+    const id = provider?.id;
+    const phone = provider?.phone || sessionPhone || '';
+
+    if (!id && !phone) {
+      setError('Sağlayıcı kimliği bulunamadı.');
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    setSuccessMsg('');
+
+    try {
+      const query = id ? `id=${encodeURIComponent(id)}` : `phone=${encodeURIComponent(phone)}`;
+      const [profRes, tagsRes] = await Promise.all([
+        axios.get(`${API_BASE}/agent/provider-profile?${query}`),
+        axios.get(`${API_BASE}/tags`).catch(() => ({ data: [] }))
+      ]);
+
+      const prov = profRes.data?.provider || provider;
+      if (prov) {
+        setForm({
+          id: prov.id,
+          name: prov.name || '',
+          phone: prov.phone || '',
+          email: prov.email || '',
+          service_keywords: safeArray(prov.service_keywords),
+          tags: safeArray(prov.tags),
+          communication_channels: safeArray(prov.communication_channels).length
+            ? safeArray(prov.communication_channels)
+            : ['PHONE', 'SMS', 'WHATSAPP', 'EMAIL'],
+          city: prov.city || '',
+          district: prov.district || '',
+          address: prov.address || '',
+          description: prov.description || ''
+        });
+      }
+
+      const rawTags = tagsRes.data?.tags || tagsRes.data || [];
+      setAvailableTags(safeArray(rawTags));
+    } catch (err) {
+      setError(err.response?.data?.error || err.message || 'Profil bilgileri yüklenemedi.');
+    } finally {
+      setLoading(false);
+    }
+  }, [API_BASE, provider, sessionPhone]);
+
+  useEffect(() => {
+    if (isOpen) {
+      loadProfileAndTags();
+    }
+  }, [isOpen, loadProfileAndTags]);
+
+  if (!isOpen) return null;
+
+  const handleAddKeywords = () => {
+    const parts = newKeywordInput
+      .split(',')
+      .map((k) => k.trim().toLocaleLowerCase('tr-TR'))
+      .filter(Boolean);
+    if (parts.length === 0) return;
+
+    setForm((prev) => ({
+      ...prev,
+      service_keywords: Array.from(new Set([...prev.service_keywords, ...parts])).slice(0, MAX_KEYWORDS)
+    }));
+    setNewKeywordInput('');
+  };
+
+  const handleRemoveKeyword = (kw) => {
+    setForm((prev) => ({
+      ...prev,
+      service_keywords: prev.service_keywords.filter((item) => item !== kw)
+    }));
+  };
+
+  const handleToggleTag = (tagStr) => {
+    setForm((prev) => {
+      const exists = prev.tags.includes(tagStr);
+      return {
+        ...prev,
+        tags: exists ? prev.tags.filter((t) => t !== tagStr) : [...prev.tags, tagStr]
+      };
+    });
+  };
+
+  const handleToggleChannel = (ch) => {
+    setForm((prev) => {
+      const exists = prev.communication_channels.includes(ch);
+      const next = exists
+        ? prev.communication_channels.filter((c) => c !== ch)
+        : [...prev.communication_channels, ch];
+      return { ...prev, communication_channels: next.length ? next : [ch] };
+    });
+  };
+
+  const handleSave = async (e) => {
+    e.preventDefault();
+    if (!form.id) return;
+
+    const pendingParts = newKeywordInput
+      .split(',')
+      .map((k) => k.trim().toLocaleLowerCase('tr-TR'))
+      .filter(Boolean);
+    const finalKeywords = Array.from(new Set([...form.service_keywords, ...pendingParts])).slice(0, MAX_KEYWORDS);
+
+    if (!form.name.trim()) {
+      setError('Firma adı zorunludur.');
+      return;
+    }
+    if (finalKeywords.length === 0) {
+      setError('En az 1 adet hizmet anahtar kelimesi eklemelisiniz.');
+      return;
+    }
+
+    setSaving(true);
+    setError(null);
+    setSuccessMsg('');
+
+    try {
+      const res = await axios.put(`${API_BASE}/agent/provider-profile/${form.id}`, {
+        name: form.name.trim(),
+        phone: form.phone.trim(),
+        email: form.email.trim(),
+        service_keywords: finalKeywords,
+        tags: form.tags,
+        communication_channels: form.communication_channels,
+        city: form.city.trim(),
+        district: form.district.trim(),
+        address: form.address.trim(),
+        description: form.description.trim()
+      });
+
+      const updated = res.data?.provider;
+      setForm((prev) => ({
+        ...prev,
+        service_keywords: updated?.service_keywords ? safeArray(updated.service_keywords) : finalKeywords
+      }));
+      setNewKeywordInput('');
+      setSuccessMsg('Profil bilgileriniz ve anahtar kelimeleriniz güncellendi.');
+
+      if (typeof onSaved === 'function') {
+        onSaved(updated);
+      }
+    } catch (err) {
+      setError(err.response?.data?.error || err.message || 'Güncelleme başarısız oldu.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-neutral-950/40 backdrop-blur-xs flex items-center justify-center p-4 z-[9999]">
+      <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col border border-neutral-200 shadow-2xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-neutral-100 flex items-center justify-between bg-neutral-50/70">
+          <div className="flex items-center gap-2">
+            <Edit3 size={16} className="text-blue-900" />
+            <div>
+              <h3 className="font-bold text-sm text-neutral-950">Profil &amp; Anahtar Kelime Bilgilerimi Düzenle</h3>
+              {form.id && <p className="text-[10px] font-mono text-neutral-500">Sağlayıcı ID: #{form.id}</p>}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 text-neutral-400 hover:text-neutral-800 rounded-lg cursor-pointer"
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        <form onSubmit={handleSave} className="p-6 overflow-y-auto space-y-4 text-xs">
+          {loading ? (
+            <div className="py-12 flex items-center justify-center gap-2 text-neutral-500">
+              <Loader2 size={18} className="animate-spin text-blue-900" />
+              <span>Bilgileriniz yükleniyor...</span>
+            </div>
+          ) : (
+            <>
+              {error && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs font-medium flex items-center gap-1.5">
+                  <AlertCircle size={14} className="shrink-0" />
+                  <span>{error}</span>
+                </div>
+              )}
+              {successMsg && (
+                <div className="p-2.5 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs font-semibold flex items-center gap-1.5">
+                  <Check size={14} className="shrink-0" />
+                  <span>{successMsg}</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[10px] font-mono uppercase font-semibold text-neutral-500 mb-1">Firma / Usta Adı *</label>
+                  <input
+                    type="text"
+                    required
+                    value={form.name}
+                    onChange={(e) => setForm({ ...form, name: e.target.value })}
+                    className="w-full p-2.5 text-xs rounded-xl border border-neutral-200 focus:border-blue-900 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-mono uppercase font-semibold text-neutral-500 mb-1">Telefon *</label>
+                  <input
+                    type="tel"
+                    required
+                    value={form.phone}
+                    onChange={(e) => setForm({ ...form, phone: e.target.value })}
+                    className="w-full p-2.5 text-xs font-mono rounded-xl border border-neutral-200 focus:border-blue-900 outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[10px] font-mono uppercase font-semibold text-neutral-500 mb-1">E-posta</label>
+                  <input
+                    type="email"
+                    value={form.email}
+                    onChange={(e) => setForm({ ...form, email: e.target.value })}
+                    placeholder="info@firma.com"
+                    className="w-full p-2.5 text-xs rounded-xl border border-neutral-200 focus:border-blue-900 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-mono uppercase font-semibold text-neutral-500 mb-1">İl</label>
+                  <input
+                    type="text"
+                    value={form.city}
+                    onChange={(e) => setForm({ ...form, city: e.target.value })}
+                    placeholder="İstanbul"
+                    className="w-full p-2.5 text-xs rounded-xl border border-neutral-200 focus:border-blue-900 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-mono uppercase font-semibold text-neutral-500 mb-1">İlçe</label>
+                  <input
+                    type="text"
+                    value={form.district}
+                    onChange={(e) => setForm({ ...form, district: e.target.value })}
+                    placeholder="Kadıköy"
+                    className="w-full p-2.5 text-xs rounded-xl border border-neutral-200 focus:border-blue-900 outline-none"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-mono uppercase font-semibold text-neutral-500 mb-1">Açık Adres / Hizmet Bölgesi</label>
+                <input
+                  type="text"
+                  value={form.address}
+                  onChange={(e) => setForm({ ...form, address: e.target.value })}
+                  placeholder="Mahalle, cadde veya hizmet verilen semtler..."
+                  className="w-full p-2.5 text-xs rounded-xl border border-neutral-200 focus:border-blue-900 outline-none"
+                />
+              </div>
+
+              {/* Hizmet Anahtar Kelimeleri */}
+              <div className="p-3.5 bg-neutral-50 border border-neutral-200 rounded-xl space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <label className="text-[10px] font-mono uppercase font-bold text-neutral-700">
+                    Hizmet Anahtar Kelimeleri *
+                  </label>
+                  <span className="text-[10px] font-mono text-neutral-500">
+                    {form.service_keywords.length} / {MAX_KEYWORDS}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {form.service_keywords.length === 0 ? (
+                    <span className="text-[11px] text-neutral-400 italic">Henüz anahtar kelime eklenmemiş.</span>
+                  ) : (
+                    form.service_keywords.map((kw, idx) => (
+                      <span
+                        key={`${kw}-${idx}`}
+                        className="px-2 py-1 bg-white border border-blue-200 text-blue-900 rounded-lg text-[11px] font-semibold flex items-center gap-1"
+                      >
+                        <span>{kw}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveKeyword(kw)}
+                          className="text-neutral-400 hover:text-rose-600 cursor-pointer"
+                          title="Kaldır"
+                        >
+                          <X size={11} />
+                        </button>
+                      </span>
+                    ))
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 pt-1">
+                  <input
+                    type="text"
+                    value={newKeywordInput}
+                    onChange={(e) => setNewKeywordInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddKeywords();
+                      }
+                    }}
+                    placeholder="Yeni kelime ekle (virgülle birden fazla yazabilirsiniz)..."
+                    className="flex-1 px-3 py-2 text-xs bg-white rounded-lg border border-neutral-200 focus:border-blue-900 outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddKeywords}
+                    disabled={!newKeywordInput.trim()}
+                    className="px-3 py-2 bg-blue-900 hover:bg-blue-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    <Plus size={13} />
+                    <span>Ekle</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Uzmanlık Etiketleri */}
+              {availableTags.length > 0 && (
+                <div>
+                  <label className="block text-[10px] font-mono uppercase font-semibold text-neutral-500 mb-1.5">
+                    Uzmanlık Etiketleri
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {availableTags.map((t) => {
+                      const tagStr = String(t.tag_name || t.name || t).replace(/^#/, '');
+                      const isSelected = form.tags.includes(tagStr);
+                      return (
+                        <button
+                          key={t.id || tagStr}
+                          type="button"
+                          onClick={() => handleToggleTag(tagStr)}
+                          className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold flex items-center gap-1 transition cursor-pointer ${
+                            isSelected
+                              ? 'bg-blue-50 text-blue-800 border-blue-300'
+                              : 'bg-white text-neutral-600 border-neutral-200 hover:bg-neutral-50'
+                          }`}
+                        >
+                          <Tag size={10} />
+                          <span>#{tagStr}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* İletişim Kanalları */}
+              <div>
+                <label className="block text-[10px] font-mono uppercase font-semibold text-neutral-500 mb-1.5">
+                  İletişim Kanalları
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  {ALL_CHANNELS.map((ch) => {
+                    const active = form.communication_channels.includes(ch);
+                    return (
+                      <button
+                        key={ch}
+                        type="button"
+                        onClick={() => handleToggleChannel(ch)}
+                        className={`px-3 py-1.5 rounded-lg border text-[11px] font-bold transition cursor-pointer ${
+                          active
+                            ? 'bg-blue-900 text-white border-blue-900'
+                            : 'bg-white text-neutral-600 border-neutral-200 hover:bg-neutral-50'
+                        }`}
+                      >
+                        {ch}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-mono uppercase font-semibold text-neutral-500 mb-1">Firma Açıklaması / Notlar</label>
+                <textarea
+                  rows={2}
+                  value={form.description}
+                  onChange={(e) => setForm({ ...form, description: e.target.value })}
+                  placeholder="Verdiğiniz hizmetler, çalışma saatleri vb..."
+                  className="w-full p-2.5 text-xs rounded-xl border border-neutral-200 focus:border-blue-900 outline-none resize-none bg-neutral-50"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-neutral-100">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 border border-neutral-200 rounded-xl text-xs font-semibold text-neutral-700 hover:bg-neutral-50 cursor-pointer"
+                >
+                  Kapat
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-5 py-2 bg-blue-900 hover:bg-blue-800 disabled:opacity-60 text-white rounded-xl text-xs font-bold shadow-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  {saving && <Loader2 size={13} className="animate-spin" />}
+                  <span>{saving ? 'Kaydediliyor...' : 'Değişiklikleri Kaydet'}</span>
+                </button>
+              </div>
+            </>
+          )}
+        </form>
+      </div>
+    </div>
+  );
+}
 
 function ProviderRequestCard({ req, providerId, API_BASE, onRefresh, systemSettings, userLists }) {
   const reqStatus = safeUpper(req.status) || 'MATCHED';
@@ -301,7 +739,7 @@ function ProviderRequestCard({ req, providerId, API_BASE, onRefresh, systemSetti
             <>
               <button type="button" disabled={btnLoading} onClick={handleSkip} className="px-3 py-2 text-neutral-600 hover:bg-neutral-100 border rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50">Pas Geç</button>
               <button type="button" disabled={btnLoading} onClick={handleAccept} className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-60 transition">
-                {btnLoading ? <><Loader2 size={13} className="animate-spin" /><span>İşleniyor...</span></> : <><Check size={14} /><span>Şartları Onayla & İşi Kabul Et</span></>}
+                {btnLoading ? <><Loader2 size={13} className="animate-spin" /><span>İşleniyor...</span></> : <><Check size={14} /><span>Şartları Onayla &amp; İşi Kabul Et</span></>}
               </button>
             </>
           )}
@@ -323,6 +761,7 @@ export default function ProviderDashboard() {
   const provider = useMemo(() => providerInfoData?.provider || session || {}, [providerInfoData, session]);
   const providerId = provider?.id || session?.id;
 
+  const [isEditProfileOpen, setIsEditProfileOpen] = useState(false);
   const [activeTab, setActiveTab] = useState('ASSIGNED'); 
   const [filterStatus, setFilterStatus] = useState('ALL');
 
@@ -340,6 +779,7 @@ export default function ProviderDashboard() {
 
   const assignedRequests = useMemo(() => safeArray(assignedData?.requests), [assignedData]);
   const poolRequests = useMemo(() => safeArray(poolData?.poolRequests), [poolData]);
+  const providerKeywords = useMemo(() => safeArray(provider?.service_keywords), [provider?.service_keywords]);
 
   const filteredAssigned = useMemo(() => {
     if (filterStatus === 'ALL') return assignedRequests;
@@ -388,29 +828,67 @@ export default function ProviderDashboard() {
 
   return (
     <div className="max-w-4xl mx-auto w-full space-y-6 px-4 py-8">
-      <div className="bg-white rounded-2xl border border-neutral-200/90 p-5 shadow-xs flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-        <div className="flex items-center space-x-3.5">
-          <div className="w-12 h-12 rounded-2xl bg-neutral-950 text-white flex items-center justify-center font-bold text-lg shadow-sm shrink-0">
-            {provider?.name ? provider.name.charAt(0).toUpperCase() : <User size={22} />}
-          </div>
-          <div>
-            <div className="flex items-center space-x-2">
-              <h3 className="font-extrabold text-neutral-900 text-base">{provider?.name || 'Hizmet Sağlayıcı'}</h3>
-              <span className="text-[10px] font-mono bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-0.5 rounded-full font-bold flex items-center gap-1"><ShieldCheck size={11} /> Onaylı Profil</span>
+      <div className="bg-white rounded-2xl border border-neutral-200/90 p-5 shadow-xs space-y-3">
+        <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+          <div className="flex items-center space-x-3.5">
+            <div className="w-12 h-12 rounded-2xl bg-neutral-950 text-white flex items-center justify-center font-bold text-lg shadow-sm shrink-0">
+              {provider?.name ? provider.name.charAt(0).toUpperCase() : <User size={22} />}
             </div>
-            <p className="text-xs text-neutral-500 font-mono mt-0.5">{provider?.phone || session?.phone}</p>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="font-extrabold text-neutral-900 text-base">{provider?.name || 'Hizmet Sağlayıcı'}</h3>
+                <span className="text-[10px] font-mono bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-0.5 rounded-full font-bold flex items-center gap-1"><ShieldCheck size={11} /> Onaylı Profil</span>
+              </div>
+              <p className="text-xs text-neutral-500 font-mono mt-0.5">
+                {provider?.phone || session?.phone}
+                {provider?.email ? ` • ${provider.email}` : ''}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 w-full md:w-auto justify-between md:justify-end border-t md:border-t-0 pt-3 md:pt-0">
+            <div className="flex items-center gap-2.5">
+              <div className="flex flex-col items-center bg-amber-50/70 border border-amber-200/80 px-3 py-1.5 rounded-xl">
+                <span className="text-[9px] font-mono text-amber-700 uppercase font-bold flex items-center gap-1"><Star size={10} fill="#f59e0b" className="text-amber-500" /> Müşteri Puanı</span>
+                <span className="text-sm font-extrabold text-amber-900 mt-0.5">{provider?.avg_rating ? Number(parseFloat(provider.avg_rating).toFixed(1)) : '5.0'} / 5.0</span>
+              </div>
+              <div className="flex flex-col items-center bg-blue-50/70 border border-blue-200/80 px-3 py-1.5 rounded-xl">
+                <span className="text-[9px] font-mono text-blue-700 uppercase font-bold flex items-center gap-1"><Award size={10} className="text-blue-500" /> Sistem Skoru</span>
+                <span className="text-sm font-extrabold text-blue-900 mt-0.5">{provider?.priority_score || '100'} Puan</span>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setIsEditProfileOpen(true)}
+              className="px-3.5 py-2.5 bg-blue-900 hover:bg-blue-800 text-white rounded-xl text-xs font-bold shadow-xs transition flex items-center gap-1.5 cursor-pointer shrink-0"
+              title="Firma bilgilerini ve anahtar kelimeleri düzenle"
+            >
+              <Edit3 size={14} />
+              <span>Profili Düzenle</span>
+            </button>
           </div>
         </div>
-        <div className="flex items-center gap-3 w-full md:w-auto justify-between md:justify-end border-t md:border-t-0 pt-3 md:pt-0">
-          <div className="flex flex-col items-center bg-amber-50/70 border border-amber-200/80 px-3.5 py-1.5 rounded-xl">
-            <span className="text-[9px] font-mono text-amber-700 uppercase font-bold flex items-center gap-1"><Star size={10} fill="#f59e0b" className="text-amber-500" /> Müşteri Puanı</span>
-            <span className="text-sm font-extrabold text-amber-900 mt-0.5">{provider?.avg_rating ? Number(parseFloat(provider.avg_rating).toFixed(1)) : '5.0'} / 5.0</span>
+
+        {providerKeywords.length > 0 && (
+          <div className="pt-2.5 border-t border-neutral-100 flex flex-wrap items-center gap-1.5">
+            <span className="text-[10px] font-mono uppercase font-semibold text-neutral-400 mr-1">Anahtar Kelimeler:</span>
+            {providerKeywords.slice(0, 6).map((kw, idx) => (
+              <span key={idx} className="px-2 py-0.5 bg-neutral-100 border border-neutral-200 text-neutral-700 rounded-md text-[10px] font-medium">
+                {kw}
+              </span>
+            ))}
+            {providerKeywords.length > 6 && (
+              <button
+                type="button"
+                onClick={() => setIsEditProfileOpen(true)}
+                className="px-2 py-0.5 bg-blue-50 border border-blue-200 text-blue-800 rounded-md text-[10px] font-bold cursor-pointer hover:bg-blue-100"
+              >
+                +{providerKeywords.length - 6} daha
+              </button>
+            )}
           </div>
-          <div className="flex flex-col items-center bg-blue-50/70 border border-blue-200/80 px-3.5 py-1.5 rounded-xl">
-            <span className="text-[9px] font-mono text-blue-700 uppercase font-bold flex items-center gap-1"><Award size={10} className="text-blue-500" /> Sistem Skoru</span>
-            <span className="text-sm font-extrabold text-blue-900 mt-0.5">{provider?.priority_score || '100'} Puan</span>
-          </div>
-        </div>
+        )}
       </div>
 
       <div className="flex items-center justify-between border-b pb-3">
@@ -460,7 +938,7 @@ export default function ProviderDashboard() {
       {activeTab === 'POOL' && (
         <div className="space-y-4">
           <div className="p-3.5 bg-blue-50/60 border border-blue-200 rounded-xl text-xs text-blue-900">
-            Aşağıdaki talepler uzmanlık alanlarınızla eşleşen açık havuz talepleridir. <strong>"Talip Ol & Teklif Ver"</strong> diyerek sıraya girebilirsiniz.
+            Aşağıdaki talepler uzmanlık alanlarınızla eşleşen açık havuz talepleridir. <strong>"Talip Ol &amp; Teklif Ver"</strong> diyerek sıraya girebilirsiniz.
           </div>
           {poolRequests.length === 0 ? (
             <div className="text-center py-12 text-neutral-400 text-xs bg-white rounded-xl border border-dashed">Açık havuz talebi bulunmuyor.</div>
@@ -506,7 +984,7 @@ export default function ProviderDashboard() {
                           </div>
                         )}
                         <button onClick={() => { if (isExpanded) { setExpandedPoolReqId(null); } else { setExpandedPoolReqId(req.id); setPoolBidData({ budget: '', targetDate: '', description: '' }); } }} className={`px-4 py-2 border rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow-xs ${isExpanded ? 'bg-neutral-100 text-neutral-600 border-neutral-300 hover:bg-neutral-200' : 'bg-transparent text-neutral-800 border-neutral-300 hover:bg-neutral-50'}`}>
-                          {isExpanded ? <><X size={13} /><span>Vazgeç</span></> : <><Send size={13} className="text-emerald-600" /><span>Talip Ol & Teklif Ver</span></>}
+                          {isExpanded ? <><X size={13} /><span>Vazgeç</span></> : <><Send size={13} className="text-emerald-600" /><span>Talip Ol &amp; Teklif Ver</span></>}
                         </button>
                       </div>
                     </div>
@@ -519,7 +997,7 @@ export default function ProviderDashboard() {
                           <div><label className="text-[10px] font-mono uppercase text-neutral-500 block mb-1 font-bold">Hedef Teslimat</label><input type="datetime-local" value={poolBidData.targetDate} onChange={(e) => setPoolBidData(prev => ({ ...prev, targetDate: e.target.value }))} className="w-full p-2 text-xs font-mono rounded-lg border border-neutral-200 bg-white outline-none focus:border-neutral-900" /></div>
                         </div>
                         <div><label className="text-[10px] font-mono uppercase text-neutral-500 mb-1 font-bold flex items-center gap-1"><AlignLeft size={11} className="text-neutral-500" /><span>Teklif Açıklaması</span></label><textarea rows={2} value={poolBidData.description} onChange={(e) => setPoolBidData(prev => ({ ...prev, description: e.target.value }))} placeholder="Müşteriye iletmek istediğiniz özel not veya şart..." className="w-full p-2 text-xs rounded-lg border border-neutral-200 bg-white outline-none focus:border-neutral-900 resize-none font-medium text-neutral-800" /></div>
-                        <div className="flex justify-end pt-2"><button disabled={isJoining} onClick={() => handleJoinPoolWithBid(req.id)} className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow-sm disabled:opacity-60">{isJoining ? <Loader2 size={13} className="animate-spin" /> : <Check size={14} />}<span>Teklifi İlet & Sıraya Gir</span></button></div>
+                        <div className="flex justify-end pt-2"><button disabled={isJoining} onClick={() => handleJoinPoolWithBid(req.id)} className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow-sm disabled:opacity-60">{isJoining ? <Loader2 size={13} className="animate-spin" /> : <Check size={14} />}<span>Teklifi İlet &amp; Sıraya Gir</span></button></div>
                       </div>
                     )}
                   </div>
@@ -531,6 +1009,19 @@ export default function ProviderDashboard() {
       )}
 
       {activeTab === 'LISTS' && <CustomListsManager ownerType="PROVIDER" ownerId={session?.phone} onReworkRequest={() => {}} onDirectReorder={() => {}} />}
+
+      <ProviderEditModal
+        isOpen={isEditProfileOpen}
+        onClose={() => setIsEditProfileOpen(false)}
+        provider={provider}
+        sessionPhone={session?.phone}
+        API_BASE={API_BASE}
+        onSaved={() => {
+          mutateProviderInfo();
+          mutatePool();
+          mutateAssigned();
+        }}
+      />
     </div>
   );
 }
