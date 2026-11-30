@@ -1,10 +1,15 @@
 // backend/routes/agentRoutes.js
 const express = require('express');
 const router = express.Router();
-const { searchProvidersByRequest, suggestOrMatchTags } = require('../services/agentSearchService');
-const { saveProviderAndSendOutreach } = require('../services/agentOutreachService');
+const {
+  searchProvidersByRequest,
+  suggestOrMatchTags,
+  saveProviderAndSendOutreach,
+  getProviderProfile,
+  updateProviderProfile
+} = require('../services/agentSearchService');
 
-// Salt okunur: API key'e göre modeli algılayıp telefon & e-posta dahil 4 aday döner
+// 4'lü AI sağlayıcı arama (telefon, e-posta, web sitesi dahil)
 router.post('/search', async (req, res) => {
   try {
     const { keywords = '', location = '', tags = [], apiKey: bodyKey = '' } = req.body || {};
@@ -27,7 +32,7 @@ router.post('/search', async (req, res) => {
   }
 });
 
-// Salt okunur: Mevcut etiketlerle eşleştirir, eşleşmezse yeni etiket önerileri döner
+// Akıllı etiketleme ve yeni etiket önerisi
 router.post('/suggest-tags', async (req, res) => {
   try {
     const { keywords = '', location = '', existingTags = [], apiKey: bodyKey = '' } = req.body || {};
@@ -50,7 +55,7 @@ router.post('/suggest-tags', async (req, res) => {
   }
 });
 
-// Seçilen AI öneri sağlayıcısını sisteme kaydeder ve simülasyon SMS / E-posta gönderir
+// SMS / E-posta simülasyonu gönder ve sağlayıcıyı talep anahtar kelimeleriyle service_providers tablosuna kaydet
 router.post('/outreach', async (req, res) => {
   try {
     const { candidate, request, channels, customMessage } = req.body || {};
@@ -67,6 +72,29 @@ router.post('/outreach', async (req, res) => {
     return res.status(status).json({
       error: error.message || 'Mesaj gönderme ve sağlayıcı kaydetme sırasında hata oluştu.'
     });
+  }
+});
+
+// Sağlayıcı profil bilgilerini getir (id veya phone ile)
+router.get('/provider-profile', async (req, res) => {
+  try {
+    const { id, phone } = req.query || {};
+    const provider = await getProviderProfile({ id, phone });
+    return res.status(200).json({ provider });
+  } catch (error) {
+    const status = error.statusCode || 500;
+    return res.status(status).json({ error: error.message || 'Sağlayıcı profili alınamadı.' });
+  }
+});
+
+// Sağlayıcı kendi anahtar kelimelerini ve profil ayarlarını günceller
+router.put('/provider-profile/:id', async (req, res) => {
+  try {
+    const provider = await updateProviderProfile(req.params.id, req.body || {});
+    return res.status(200).json({ success: true, provider });
+  } catch (error) {
+    const status = error.statusCode || 500;
+    return res.status(status).json({ error: error.message || 'Profil güncellenemedi.' });
   }
 });
 
