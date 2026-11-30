@@ -6,7 +6,8 @@ const {
   suggestOrMatchTags,
   saveProviderAndSendOutreach,
   getProviderProfile,
-  updateProviderProfile
+  updateProviderProfile,
+  reviseOfferAndReturnToPool
 } = require('../services/agentSearchService');
 
 // 4'lü AI sağlayıcı arama (telefon, e-posta, web sitesi dahil)
@@ -95,6 +96,36 @@ router.put('/provider-profile/:id', async (req, res) => {
   } catch (error) {
     const status = error.statusCode || 500;
     return res.status(status).json({ error: error.message || 'Profil güncellenemedi.' });
+  }
+});
+
+// Sağlayıcı MATCHED aşamasında yeni teklif verir ve talebi bir önceki statüye (POOL) döndürür
+router.post('/requests/:id/re-bid', async (req, res) => {
+  try {
+    const {
+      providerId,
+      providerBudget,
+      providerCurrency = 'TRY',
+      providerTargetDate,
+      providerDescription
+    } = req.body || {};
+
+    const result = await reviseOfferAndReturnToPool({
+      requestId: req.params.id,
+      providerId,
+      providerBudget,
+      providerCurrency,
+      providerTargetDate,
+      providerDescription
+    });
+
+    return res.status(200).json(result);
+  } catch (error) {
+    console.error('[AGENT RE-BID ERROR]:', error.message);
+    const status = error.statusCode || 500;
+    return res.status(status).json({
+      error: error.message || 'Yeni teklif gönderilemedi.'
+    });
   }
 });
 

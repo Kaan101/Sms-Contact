@@ -477,6 +477,7 @@ function ProviderRequestCard({ req, providerId, API_BASE, onRefresh, systemSetti
   const [budget, setBudget] = useState(initialBudget);
   const [targetDate, setTargetDate] = useState(initialDate);
   const [description, setDescription] = useState(req.provider_description || req.notes || '');
+  const [isRebidding, setIsRebidding] = useState(false);
 
   const [btnLoading, setBtnLoading] = useState(false);
   const [feedback, setFeedback] = useState(null);
@@ -488,7 +489,9 @@ function ProviderRequestCard({ req, providerId, API_BASE, onRefresh, systemSetti
     setTimeout(() => setFeedback(null), 3500);
   };
 
+  // SWR 2sn yenilemelerinde yeni teklif yazarken alanların sıfırlanmasını engelle
   useEffect(() => {
+    if (isRebidding) return;
     setBudget(req.provider_budget ?? req.matched_budget ?? '');
     const rawDate = req.provider_target_date || req.matched_target_date;
     if (rawDate) {
@@ -500,7 +503,7 @@ function ProviderRequestCard({ req, providerId, API_BASE, onRefresh, systemSetti
       setTargetDate('');
     }
     setDescription(req.provider_description || req.notes || '');
-  }, [req]);
+  }, [req, isRebidding]);
 
   const handleAccept = async () => {
     setBtnLoading(true);
@@ -520,6 +523,27 @@ function ProviderRequestCard({ req, providerId, API_BASE, onRefresh, systemSetti
       onRefresh();
     } catch (err) {
       showFeedback('error', err.response?.data?.message || 'İşlem başarısız');
+    } finally {
+      setBtnLoading(false);
+    }
+  };
+
+  const handleSubmitRebid = async () => {
+    setBtnLoading(true);
+    setFeedback(null);
+    try {
+      await axios.post(`${API_BASE}/agent/requests/${req.id}/re-bid`, {
+        providerId,
+        providerBudget: budget !== '' ? parseFloat(budget) : null,
+        providerCurrency: 'TRY',
+        providerTargetDate: targetDate ? new Date(targetDate).toISOString() : null,
+        providerDescription: description
+      });
+      setIsRebidding(false);
+      showFeedback('success', 'Yeni teklif iletildi, talep havuza döndü');
+      onRefresh();
+    } catch (err) {
+      showFeedback('error', err.response?.data?.error || err.response?.data?.message || 'Yeni teklif gönderilemedi');
     } finally {
       setBtnLoading(false);
     }
@@ -593,6 +617,7 @@ function ProviderRequestCard({ req, providerId, API_BASE, onRefresh, systemSetti
   const rawContact = safeString(req.contact_value).replace(/\|HIDDEN/gi, '').replace(/\|SHARED/gi, '').trim();
   const displayContact = forceRevealContact ? rawContact : 'Gizli (Müşteri Seçince Açılacak)';
   const showWhatsApp = forceRevealContact && safeString(req.preferred_channel).includes('WHATSAPP');
+  const fieldsLocked = !isRebidding;
 
   return (
     <div className="bg-white rounded-xl border border-neutral-200 p-4 shadow-xs space-y-4">
@@ -664,36 +689,50 @@ function ProviderRequestCard({ req, providerId, API_BASE, onRefresh, systemSetti
         )}
       </div>
 
-      {/* ŞARTLAR PANELİ: MÜŞTERİ SEÇTİĞİ İÇİN BAŞTAN KİLİTLİ */}
-      <div className="bg-neutral-50 rounded-xl border border-neutral-200/80 p-3 space-y-3">
+      {/* ŞARTLAR PANELİ: NORMALDE KİLİTLİ, "YENİ TEKLİF VER" DENİNCE DÜZENLENEBİLİR */}
+      <div className={`rounded-xl border p-3 space-y-3 transition ${isRebidding ? 'bg-blue-50/50 border-blue-300' : 'bg-neutral-50 border-neutral-200/80'}`}>
         <div className="flex items-center justify-between">
-          <span className="text-xs font-bold text-neutral-800 flex items-center gap-1.5">
-            <DollarSign size={14} className="text-emerald-600" />
-            <span>Müşterinin Onayına Sunulan Şartlar (Kilitli)</span>
+          <span className={`text-xs font-bold flex items-center gap-1.5 ${isRebidding ? 'text-blue-950' : 'text-neutral-800'}`}>
+            <DollarSign size={14} className={isRebidding ? 'text-blue-700' : 'text-emerald-600'} />
+            <span>
+              {isRebidding
+                ? 'Yeni Teklif Şartlarını Girin (Talep Müşteri Seçimine Dönecek)'
+                : 'Müşterinin Onayına Sunulan Şartlar (Kilitli)'}
+            </span>
           </span>
         </div>
 
-        <div className="space-y-3 pt-1 animate-in fade-in duration-200">
+        <div className="space-y-3 pt-1">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="text-[10px] font-mono uppercase text-neutral-500 block mb-1 font-bold">Tutar (TRY)</label>
               <input
                 type="number"
-                disabled={true}
-                readOnly={true}
+                disabled={fieldsLocked}
+                readOnly={fieldsLocked}
                 value={budget}
+                onChange={(e) => setBudget(e.target.value)}
                 placeholder="Örn: 1500"
-                className="w-full p-2 text-xs font-mono font-bold rounded-lg border border-neutral-200 outline-none bg-neutral-200 text-neutral-700 cursor-not-allowed select-none opacity-90"
+                className={`w-full p-2 text-xs font-mono font-bold rounded-lg border outline-none ${
+                  fieldsLocked
+                    ? 'border-neutral-200 bg-neutral-200 text-neutral-700 cursor-not-allowed select-none opacity-90'
+                    : 'border-blue-300 bg-white text-neutral-950 focus:border-blue-900'
+                }`}
               />
             </div>
             <div>
               <label className="text-[10px] font-mono uppercase text-neutral-500 block mb-1 font-bold">Hedef Teslimat Tarihi</label>
               <input
                 type="datetime-local"
-                disabled={true}
-                readOnly={true}
+                disabled={fieldsLocked}
+                readOnly={fieldsLocked}
                 value={targetDate}
-                className="w-full p-2 text-xs font-mono rounded-lg border border-neutral-200 outline-none bg-neutral-200 text-neutral-700 cursor-not-allowed select-none opacity-90"
+                onChange={(e) => setTargetDate(e.target.value)}
+                className={`w-full p-2 text-xs font-mono rounded-lg border outline-none ${
+                  fieldsLocked
+                    ? 'border-neutral-200 bg-neutral-200 text-neutral-700 cursor-not-allowed select-none opacity-90'
+                    : 'border-blue-300 bg-white text-neutral-950 focus:border-blue-900'
+                }`}
               />
             </div>
           </div>
@@ -703,11 +742,16 @@ function ProviderRequestCard({ req, providerId, API_BASE, onRefresh, systemSetti
             </label>
             <textarea
               rows={2}
-              disabled={true}
-              readOnly={true}
+              disabled={fieldsLocked}
+              readOnly={fieldsLocked}
               value={description}
-              placeholder="Müşteriye iletilen özel not..."
-              className="w-full p-2 text-xs rounded-lg border border-neutral-200 outline-none resize-none font-medium bg-neutral-200 text-neutral-700 cursor-not-allowed select-none opacity-90"
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Yeni teklif gerekçeniz veya güncel şartlarınız..."
+              className={`w-full p-2 text-xs rounded-lg border outline-none resize-none font-medium ${
+                fieldsLocked
+                  ? 'border-neutral-200 bg-neutral-200 text-neutral-700 cursor-not-allowed select-none opacity-90'
+                  : 'border-blue-300 bg-white text-neutral-950 focus:border-blue-900'
+              }`}
             />
           </div>
         </div>
@@ -727,7 +771,7 @@ function ProviderRequestCard({ req, providerId, API_BASE, onRefresh, systemSetti
           )}
         </div>
 
-        <div className="flex items-center gap-2.5 ml-auto">
+        <div className="flex flex-wrap items-center gap-2 ml-auto">
           {feedback && (
             <div className={`text-xs font-semibold px-2.5 py-1 rounded-lg border flex items-center gap-1 ${feedback.type === 'success' ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-rose-50 text-rose-800 border-rose-200'}`}>
               {feedback.type === 'success' ? <Check size={12} className="text-emerald-600" /> : <AlertCircle size={12} className="text-rose-600" />}
@@ -735,11 +779,43 @@ function ProviderRequestCard({ req, providerId, API_BASE, onRefresh, systemSetti
             </div>
           )}
 
-          {reqStatus === 'MATCHED' && (
+          {reqStatus === 'MATCHED' && !isRebidding && (
             <>
-              <button type="button" disabled={btnLoading} onClick={handleSkip} className="px-3 py-2 text-neutral-600 hover:bg-neutral-100 border rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50">Pas Geç</button>
+              <button type="button" disabled={btnLoading} onClick={handleSkip} className="px-3 py-2 text-neutral-600 hover:bg-neutral-100 border rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50">
+                Pas Geç
+              </button>
+              <button
+                type="button"
+                disabled={btnLoading}
+                onClick={() => setIsRebidding(true)}
+                className="px-3.5 py-2 bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition"
+              >
+                <Edit3 size={13} />
+                <span>Yeni Teklif Ver</span>
+              </button>
               <button type="button" disabled={btnLoading} onClick={handleAccept} className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-60 transition">
                 {btnLoading ? <><Loader2 size={13} className="animate-spin" /><span>İşleniyor...</span></> : <><Check size={14} /><span>Şartları Onayla &amp; İşi Kabul Et</span></>}
+              </button>
+            </>
+          )}
+
+          {reqStatus === 'MATCHED' && isRebidding && (
+            <>
+              <button
+                type="button"
+                disabled={btnLoading}
+                onClick={() => setIsRebidding(false)}
+                className="px-3 py-2 text-neutral-600 hover:bg-neutral-100 border rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                Vazgeç
+              </button>
+              <button
+                type="button"
+                disabled={btnLoading}
+                onClick={handleSubmitRebid}
+                className="px-4 py-2 bg-blue-900 hover:bg-blue-800 text-white rounded-lg text-xs font-bold shadow-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-60 transition"
+              >
+                {btnLoading ? <><Loader2 size={13} className="animate-spin" /><span>Gönderiliyor...</span></> : <><Send size={13} /><span>Yeni Teklifi Gönder &amp; Havuza Dön</span></>}
               </button>
             </>
           )}
@@ -928,7 +1004,15 @@ export default function ProviderDashboard() {
           ) : (
             <div className="space-y-3">
               {filteredAssigned.map(req => (
-                <ProviderRequestCard key={req.id} req={req} providerId={providerId} API_BASE={API_BASE} onRefresh={mutateAssigned} systemSettings={systemSettings} userLists={userLists} />
+                <ProviderRequestCard
+                  key={req.id}
+                  req={req}
+                  providerId={providerId}
+                  API_BASE={API_BASE}
+                  onRefresh={() => { mutateAssigned(); mutatePool(); }}
+                  systemSettings={systemSettings}
+                  userLists={userLists}
+                />
               ))}
             </div>
           )}

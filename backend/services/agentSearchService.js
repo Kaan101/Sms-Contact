@@ -1450,11 +1450,156 @@ async function updateProviderProfile(id, payload = {}) {
   return formatProviderProfileRow(updRes.rows[0]);
 }
 
+// =====================================================================
+// SAĞLAYICI YENİ TEKLİF VERME & ÖNCEKİ STATÜYE (POOL) DÖNME
+// =====================================================================
+
+async function reviseOfferAndReturnToPool({
+  requestId,
+  providerId,
+  providerBudget = null,
+  providerCurrency = 'TRY',
+  providerTargetDate = null,
+  providerDescription = ''
+}) {
+  const reqId = Number(requestId);
+  const provId = Number(providerId);
+
+  if (!reqId || !provId) {
+    const err = new Error('Geçersiz talep veya sağlayıcı bilgisi.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const hasBudget = providerBudget !== '' && providerBudget !== null && providerBudget !== undefined;
+  const parsedBudget = hasBudget ? Number(providerBudget) : null;
+  if (hasBudget && Number.isNaN(parsedBudget)) {
+    const err = new Error('Geçerli bir tutar giriniz.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const cleanDesc = String(providerDescription || '').trim();
+  const cleanTargetDate = providerTargetDate ? new Date(providerTargetDate).toISOString() : null;
+
+  if (!hasBudget && !cleanTargetDate && !cleanDesc) {
+    const err = new Error('Yeni teklif için en az tutar, tarih veya açıklama girmelisiniz.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const requestsSchema = await getTableSchema('requests');
+  const interestsSchema = await getTableSchema('request_interests');
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const reqRes = await client.query('SELECT * FROM requests WHERE id = $1 FOR UPDATE', [reqId]);
+    const reqRow = reqRes.rows[0];
+    if (!reqRow) {
+      const err = new Error('Talep bulunamadı.');
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const currentStatus = String(reqRow.status || '').toUpperCase();
+    if (currentStatus !== 'MATCHED') {
+      const err = new Error(`Yeni teklif yalnızca onay bekleyen (MATCHED) taleplerde verilebilir (Mevcut: ${currentStatus}).`);
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const assignedProvId = reqRow.matched_provider_id ?? reqRow.provider_id ?? null;
+    if (assignedProvId && Number(assignedProvId) !== provId) {
+      const err = new Error('Bu talep şu an başka bir sağlayıcıya atanmış durumda.');
+      err.statusCode = 403;
+      throw err;
+    }
+
+    // 1) Yeni teklif şartlarını request_provider_details tablosuna kaydet/güncelle
+    await client.query(
+      `INSERT INTO request_provider_details (
+         request_id, provider_id, provider_budget, provider_currency,
+         provider_target_date, provider_description, updated_at
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)
+       ON CONFLICT (request_id, provider_id)
+       DO UPDATE SET
+         provider_budget = EXCLUDED.provider_budget,
+         provider_currency = EXCLUDED.provider_currency,
+         provider_target_date = EXCLUDED.provider_target_date,
+         provider_description = EXCLUDED.provider_description,
+         updated_at = CURRENT_TIMESTAMP`,
+      [reqId, provId, parsedBudget, providerCurrency || 'TRY', cleanTargetDate, cleanDesc || null]
+    );
+
+    // 2) Sağlayıcıyı havuz/sıra tablosunda (request_interests) WAITING olarak tut
+    if (interestsSchema.size > 0) {
+      const existingInterest = await client.query(
+        'SELECT id FROM request_interests WHERE request_id = $1 AND provider_id = $2 LIMIT 1',
+        [reqId, provId]
+      );
+
+      if (existingInterest.rows.length > 0) {
+        const interestSet = ["status = 'WAITING'"];
+        if (interestsSchema.has('updated_at')) interestSet.push('updated_at = CURRENT_TIMESTAMP');
+        await client.query(
+          `UPDATE request_interests SET ${interestSet.join(', ')} WHERE request_id = $1 AND provider_id = $2`,
+          [reqId, provId]
+        );
+      } else {
+        await client.query(
+          `INSERT INTO request_interests (request_id, provider_id, status) VALUES ($1, $2, 'WAITING')`,
+          [reqId, provId]
+        );
+      }
+    }
+
+    // 3) Talebi bir önceki statüye (POOL) döndür ve seçili sağlayıcı atamasını kaldır
+    const reqSet = ["status = 'POOL'"];
+    if (requestsSchema.has('matched_provider_id')) reqSet.push('matched_provider_id = NULL');
+    if (requestsSchema.has('provider_id')) reqSet.push('provider_id = NULL');
+    if (requestsSchema.has('updated_at')) reqSet.push('updated_at = CURRENT_TIMESTAMP');
+
+    const updatedReqRes = await client.query(
+      `UPDATE requests SET ${reqSet.join(', ')} WHERE id = $1 RETURNING *`,
+      [reqId]
+    );
+
+    await client.query('COMMIT');
+
+    // İşlem loguna kaydet (hata olsa bile ana işlemi bozmaz)
+    if (reqRow.contact_value) {
+      const budgetText = parsedBudget !== null ? `${parsedBudget} ${providerCurrency || 'TRY'}` : 'Belirtilmedi';
+      await logNotificationToDb({
+        requestId: reqId,
+        recipient: reqRow.contact_value,
+        body: `[YENİ TEKLİF | Sağlayıcı #${provId}] #REQ-${reqId} için yeni teklif iletildi (Tutar: ${budgetText}). Talep müşteri seçimi için havuza (POOL) döndü.`,
+        status: 'REVISED_OFFER'
+      });
+    }
+
+    return {
+      success: true,
+      previousStatus: currentStatus,
+      newStatus: 'POOL',
+      request: updatedReqRes.rows[0]
+    };
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 module.exports = {
   searchProvidersByRequest,
   suggestOrMatchTags,
   saveProviderAndSendOutreach,
   getProviderProfile,
   updateProviderProfile,
+  reviseOfferAndReturnToPool,
   detectProviderFromKey
 };
