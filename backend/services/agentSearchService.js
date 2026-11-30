@@ -39,7 +39,7 @@ function detectProviderFromKey(rawKey = '') {
 }
 
 // =====================================================================
-// KONTAK DOĞRULAMA & WEB SİTESİNDEN TELEFON / E-POSTA ZENGİNLEŞTİRME
+// GSM (05XX) DOĞRULAMA & WEB SİTESİNDEN CEP TELEFONU / E-POSTA KAZIMA
 // =====================================================================
 
 const EMAIL_BLACKLIST = [
@@ -48,13 +48,28 @@ const EMAIL_BLACKLIST = [
   'noreply', 'no-reply', 'donotreply', 'mailer-daemon', 'yourname@', 'email@'
 ];
 
-function isValidPhone(raw) {
+function extractTurkishMobileDigits(raw) {
   const str = String(raw || '').trim();
-  if (!str || /doğrulan|belirtilmedi|bulunamadı|yok|unknown/i.test(str)) return false;
-  const digits = str.replace(/\D/g, '');
-  if (digits.length < 7 || digits.length > 14) return false;
-  if (/^(\d)\1{6,}$/.test(digits) || /000000/.test(digits)) return false;
-  return true;
+  if (!str || /doğrulan|belirtilmedi|bulunamadı|yok|unknown/i.test(str)) return '';
+  let digits = str.replace(/\D/g, '');
+
+  if (digits.startsWith('0090') && digits.length === 14) digits = digits.slice(4);
+  else if (digits.startsWith('90') && digits.length === 12) digits = digits.slice(2);
+  else if (digits.startsWith('0') && digits.length === 11) digits = digits.slice(1);
+
+  if (!/^5\d{9}$/.test(digits)) return '';
+  if (/^(\d)\1{6,}$/.test(digits) || /000000/.test(digits)) return '';
+  return digits;
+}
+
+function isValidMobilePhone(raw) {
+  return Boolean(extractTurkishMobileDigits(raw));
+}
+
+function formatMobilePhone(raw) {
+  const digits = extractTurkishMobileDigits(raw);
+  if (!digits) return '';
+  return `0${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 8)} ${digits.slice(8, 10)}`;
 }
 
 function isValidScrapedEmail(raw) {
@@ -77,6 +92,7 @@ function extractContactsFromHtml(html) {
   const result = { phone: '', email: '' };
   if (!html) return result;
 
+  // E-posta çıkarımı (mailto: -> sayfa metni)
   const mailtoMatches = [...html.matchAll(/mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/gi)];
   for (const m of mailtoMatches) {
     const candidate = decodeURIComponent(m[1] || '').trim().toLowerCase();
@@ -98,31 +114,45 @@ function extractContactsFromHtml(html) {
     }
   }
 
-  const telMatches = [...html.matchAll(/href=["']tel:([^"']+)["']/gi)];
-  for (const m of telMatches) {
-    const candidate = decodeURIComponent(m[1] || '').replace(/[^\d+\s()-]/g, '').trim();
-    if (isValidPhone(candidate)) {
-      result.phone = candidate;
+  // 1) WhatsApp bağlantılarından (wa.me / api.whatsapp.com) GSM numarası çek
+  const waMatches = [
+    ...html.matchAll(/(?:wa\.me\/|whatsapp\.com\/send\?[^"']*?phone=)(\+?[\d\s()-]{10,16})/gi)
+  ];
+  for (const m of waMatches) {
+    const formatted = formatMobilePhone(m[1]);
+    if (formatted) {
+      result.phone = formatted;
       break;
     }
   }
 
+  // 2) tel: bağlantılarından yalnızca cep telefonu (05xx) çek
+  if (!result.phone) {
+    const telMatches = [...html.matchAll(/href=["']tel:([^"']+)["']/gi)];
+    for (const m of telMatches) {
+      const candidate = decodeURIComponent(m[1] || '').replace(/[^\d+\s()-]/g, '').trim();
+      const formatted = formatMobilePhone(candidate);
+      if (formatted) {
+        result.phone = formatted;
+        break;
+      }
+    }
+  }
+
+  // 3) Sayfa metninde yalnızca Türkiye GSM (05xx / +90 5xx) desenlerini tara
   if (!result.phone) {
     const plainText = html
       .replace(/<script[\s\S]*?<\/script>/gi, ' ')
       .replace(/<style[\s\S]*?<\/style>/gi, ' ')
       .replace(/<[^>]+>/g, ' ');
 
-    const phonePatterns = [
-      /(?:\+90|0)\s*\(?\s*5\d{2}\s*\)?[\s.-]*\d{3}[\s.-]*\d{2}[\s.-]*\d{2}/,
-      /(?:\+90|0)\s*\(?\s*[2348]\d{2}\s*\)?[\s.-]*\d{3}[\s.-]*\d{2}[\s.-]*\d{2}/,
-      /\b444[\s.-]*\d[\s.-]*\d{3}\b/
+    const gsmMatches = [
+      ...plainText.matchAll(/(?:\+90|0090|0)?\s*\(?\s*5\d{2}\s*\)?[\s.-]*\d{3}[\s.-]*\d{2}[\s.-]*\d{2}/g)
     ];
-
-    for (const pattern of phonePatterns) {
-      const found = plainText.match(pattern);
-      if (found && isValidPhone(found[0])) {
-        result.phone = found[0].replace(/\s+/g, ' ').trim();
+    for (const m of gsmMatches) {
+      const formatted = formatMobilePhone(m[0]);
+      if (formatted) {
+        result.phone = formatted;
         break;
       }
     }
@@ -180,15 +210,19 @@ async function fetchHtmlWithTimeout(url, timeoutMs = 3500) {
 }
 
 async function enrichCandidateContacts(item) {
-  const hasPhone = isValidPhone(item.phone);
+  const validMobile = formatMobilePhone(item.phone);
   const hasEmail = isValidScrapedEmail(item.email);
   const website = normalizeWebsiteUrl(item.website || item.source);
 
-  if (!website || (hasPhone && hasEmail)) {
-    return { ...item, website: website || item.website || '' };
+  if (!website || (validMobile && hasEmail)) {
+    return {
+      ...item,
+      phone: validMobile,
+      website: website || item.website || ''
+    };
   }
 
-  let phone = hasPhone ? item.phone : '';
+  let phone = validMobile;
   let email = hasEmail ? item.email : '';
 
   const homeHtml = await fetchHtmlWithTimeout(website, 3000);
@@ -212,14 +246,14 @@ async function enrichCandidateContacts(item) {
 
   return {
     ...item,
-    phone: phone || '',
+    phone: formatMobilePhone(phone),
     email: email || 'Webden doğrulanmalı',
     website
   };
 }
 
 // =====================================================================
-// 1. VE 2. AŞAMA PROMPTLAR (LOKASYON ÖNCELİKLİ + TELEFON ZORUNLU)
+// 1. VE 2. AŞAMA PROMPTLAR (LOKASYON ÖNCELİKLİ + SADECE CEP TELEFONU)
 // =====================================================================
 
 function buildResearchPrompt({ keywords, location, cleanTags, broaden = false }) {
@@ -228,23 +262,24 @@ function buildResearchPrompt({ keywords, location, cleanTags, broaden = false })
   const kwText = keywords.trim() || tagText || 'Teknik servis';
 
   const proximityRule = broaden
-    ? `- "${locText}" bölgesine en yakın olacak şekilde (gerekirse komşu ilçeler, aynı il, yakın iller veya bu bölgeye hizmet veren Türkiye geneli firmalar dahil) lokasyon sınırına takılmadan bu işi yapan 6 ila 8 adet gerçek ve aktif işletme/usta bul.`
-    : `- ÖNCELİKLE "${locText}" lokasyonunda bu işi yapan gerçek işletmeleri ara. Eğer bu lokasyonda telefon numarası açıkça yayınlanmış en az 6 işletme bulamazsan, en yakından uzağa doğru (komşu ilçeler -> aynı il -> en yakın çevre iller/bölgeye hizmet verenler) genişleyerek toplam 6 ila 8 adet işletme listele.`;
+    ? `- "${locText}" bölgesine en yakın olacak şekilde (komşu ilçeler, aynı il, yakın iller veya bölgeye hizmet verenler dahil) lokasyon sınırına takılmadan bu işi yapan 6 ila 8 adet gerçek işletme/usta bul.`
+    : `- ÖNCELİKLE "${locText}" lokasyonunda bu işi yapan gerçek işletmeleri ara. Bu lokasyonda cep telefonu açıkça yayınlanmış en az 6 işletme bulamazsan, en yakından uzağa doğru (komşu ilçeler -> aynı il -> yakın çevre iller) genişleyerek 6 ila 8 adet işletme listele.`;
 
   return [
-    'Türkiye hizmet piyasası için Google/web araması yaparak gerçek hizmet sağlayıcılar ve DOĞRUDAN TELEFON BİLGİLERİNİ bul.',
+    'Türkiye hizmet piyasası için Google/web araması yaparak gerçek hizmet sağlayıcılar ve DOĞRUDAN CEP TELEFONU (GSM) BİLGİLERİNİ bul.',
     `Hedef Lokasyon: ${locText}`,
     `Müşteri Talebi / Anahtar Kelimeler: ${kwText}`,
     tagText ? `Hizmet Etiketleri: ${tagText}` : '',
     '',
     'Kesin Kurallar:',
     proximityRule,
-    '- ZORUNLU KRİTER: Sadece web sitesinde, Google İşletme profilinde veya rehberlerde gerçek ve geçerli TELEFON NUMARASI (05xx, 02xx, 03xx, 04xx, 0850 veya 444) bulunan işletmeleri listele.',
-    '- Telefon numarası bulunmayan işletmeleri listeye hiç alma; telefon numarasını ASLA uydurma.',
+    '- ZORUNLU KRİTER: SADECE gerçek Türkiye CEP TELEFONU / GSM / WhatsApp numarası (05xx veya +90 5xx ile başlayan; 053x, 054x, 055x, 050x vb.) bulunan işletmeleri ve ustaları listele.',
+    '- SABİT HAT (0212, 0216, 0312, 0232 vb.), 0850 ve 444 çağrı merkezi numaralarını KESİNLİKLE kabul etme; yalnızca sabit hattı olan firmaları listeye alma.',
+    '- Cep telefonu numarasını ASLA uydurma; arama sonuçlarında veya iletişim/WhatsApp sayfasında açıkça yer alan GSM numarasını yaz.',
     '- Listeyi hedef lokasyona EN YAKINDAN EN UZAĞA doğru sırala.',
     '- Her işletme için şu bilgileri çıkar:',
-    '  1) Gerçek Firma Adı',
-    '  2) Doğrulanmış Telefon Numarası (Zorunlu)',
+    '  1) Gerçek Firma / Usta Adı',
+    '  2) Doğrulanmış Cep Telefonu (05xx - Zorunlu)',
     '  3) E-posta Adresi (varsa; yoksa "Webden doğrulanmalı")',
     '  4) Resmi Web Sitesi URL (https://...)',
     '  5) Açık İlçe / İl bilgisi ve hedef lokasyona yakınlık + uygunluk sebebi'
@@ -257,11 +292,11 @@ function buildFormatterPrompt({ researchText, groundingSources, location, primar
     : '';
 
   return [
-    'Aşağıdaki araştırma notlarından telefon numarası bulunan EN FAZLA 8 adet hizmet sağlayıcıyı, hedef lokasyona en yakından en uzağa sıralı şekilde geçerli JSON nesnesine dönüştür.',
+    'Aşağıdaki araştırma notlarından CEP TELEFONU (05xx / +90 5xx) bulunan EN FAZLA 8 adet hizmet sağlayıcıyı, hedef lokasyona en yakından en uzağa sıralı şekilde geçerli JSON nesnesine dönüştür.',
     'Sadece JSON döndür. Metin içinde çift tırnak kullanman gerekirse tek tırnak kullan.',
-    'Telefon numarası metinde yoksa uydurma, boş string ("") bırak.',
+    'Sabit hat (02xx, 03xx, 04xx, 0850, 444) numaralarını phone alanına YAZMA; cep telefonu yoksa phone alanını boş string ("") bırak.',
     'Şema:',
-    '{"results":[{"name":"Firma Adı","phone":"Gerçek telefon numarası","email":"E-posta veya Webden doğrulanmalı","website":"https://... veya boş string","location":"İlçe, İl","matchedTag":"İlgili Etiket","source":"Web sitesi adı veya rehber","reason":"Yakınlık ve neden uygun (maksimum 1 kısa cümle)"}]}',
+    '{"results":[{"name":"Firma Adı","phone":"05xx xxx xx xx","email":"E-posta veya Webden doğrulanmalı","website":"https://... veya boş string","location":"İlçe, İl","matchedTag":"İlgili Etiket","source":"Web sitesi adı veya rehber","reason":"Yakınlık ve neden uygun (maksimum 1 kısa cümle)"}]}',
     '',
     `Hedef Lokasyon: ${location || 'Belirtilen Bölge'}`,
     `Varsayılan Etiket: ${primaryTag || 'Genel'}`,
@@ -582,8 +617,7 @@ function dedupeCandidates(list = []) {
   const unique = [];
 
   for (const item of list) {
-    const digits = String(item.phone || '').replace(/\D/g, '');
-    const phoneKey = digits.length >= 10 ? digits.slice(-10) : digits;
+    const phoneKey = extractTurkishMobileDigits(item.phone);
     const nameKey = trLower(item.name);
 
     if (phoneKey && seenPhones.has(phoneKey)) continue;
@@ -643,14 +677,16 @@ async function runLiveSearchPass({ detected, resolvedKey, keywords, location, cl
     groundingChunks
   );
 
-  // Eksik telefon/e-postaları firmanın kendi web sitesi ve /iletisim sayfasından paralel tamamla
+  // Eksik cep telefonu / e-posta bilgilerini firmanın kendi web sitesi ve /iletisim sayfasından paralel tamamla
   const enrichedSettled = await Promise.allSettled(
     baseResults.map((item) => enrichCandidateContacts(item))
   );
   const enriched = enrichedSettled.map((res, idx) => (res.status === 'fulfilled' ? res.value : baseResults[idx]));
 
-  // Mutlaka geçerli telefonu olanları tut
-  return enriched.filter((item) => isValidPhone(item.phone));
+  // Mutlaka geçerli cep telefonu (05xx) olanları tut ve standart biçime getir
+  return enriched
+    .filter((item) => isValidMobilePhone(item.phone))
+    .map((item) => ({ ...item, phone: formatMobilePhone(item.phone) }));
 }
 
 async function searchProvidersByRequest({ keywords = '', location = '', tags = [], apiKey = '' }) {
@@ -679,8 +715,8 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
     };
   }
 
-  // 1. TUR: Önce hedef lokasyona odaklan, telefonlu adayları topla
-  let withPhone = await runLiveSearchPass({
+  // 1. TUR: Önce hedef lokasyona odaklan, cep telefonlu (05xx) adayları topla
+  let withMobile = await runLiveSearchPass({
     detected,
     resolvedKey,
     keywords,
@@ -690,8 +726,8 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
     broaden: false
   });
 
-  // 2. TUR (OTOMATİK GENİŞLETME): 4 telefonlu aday çıkmadıysa lokasyon sınırını gevşetip en yakın telefonlularla tamamla
-  if (withPhone.length < 4) {
+  // 2. TUR (OTOMATİK GENİŞLETME): 4 cep telefonlu aday çıkmadıysa lokasyon sınırını gevşetip en yakın GSM'li adaylarla tamamla
+  if (withMobile.length < 4) {
     try {
       const broadened = await runLiveSearchPass({
         detected,
@@ -702,14 +738,14 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
         primaryTag,
         broaden: true
       });
-      withPhone = [...withPhone, ...broadened];
+      withMobile = [...withMobile, ...broadened];
     } catch (broadErr) {
       console.warn('[AGENT SEARCH BROADEN WARNING]:', broadErr.message);
     }
   }
 
   // Mükerrerleri temizle; önce lokasyon eşleşmesine, eşitlikte modelin yakınlık sırasına göre diz
-  const uniqueWithPhone = dedupeCandidates(withPhone)
+  const uniqueWithMobile = dedupeCandidates(withMobile)
     .map((item, idx) => ({
       item,
       idx,
@@ -719,8 +755,8 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
     .map((entry) => entry.item)
     .slice(0, 4);
 
-  if (uniqueWithPhone.length === 0) {
-    throw new Error('Telefon numarası doğrulanabilen sağlayıcı bulunamadı. Lütfen anahtar kelimeyi sadeleştirip tekrar deneyin.');
+  if (uniqueWithMobile.length === 0) {
+    throw new Error('Cep telefonu (05xx) doğrulanabilen sağlayıcı bulunamadı. Lütfen anahtar kelimeyi sadeleştirip tekrar deneyin.');
   }
 
   return {
@@ -728,8 +764,8 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
     provider: detected.provider,
     providerLabel: detected.label,
     model: detected.model,
-    count: uniqueWithPhone.length,
-    results: uniqueWithPhone
+    count: uniqueWithMobile.length,
+    results: uniqueWithMobile
   };
 }
 
