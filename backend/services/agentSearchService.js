@@ -809,7 +809,8 @@ async function runLiveSearchPass({
 async function searchProvidersByRequest({ keywords = '', location = '', tags = [], apiKey = '' }) {
   const cleanTags = normalizeTags(tags);
   const primaryTag = cleanTags[0] || 'Genel';
-  const resolvedKey = resolveEnvApiKey(apiKey);
+  // WOZ ekranı yalnızca önyüzden gönderilen API anahtarını kullanır (Railway ENV'ye düşmez)
+  const resolvedKey = String(apiKey || '').trim();
   const detected = detectProviderFromKey(resolvedKey);
 
   console.log(`[AGENT SEARCH] provider=${detected.provider} loc="${location}" tags=[${cleanTags.join(',')}] kw="${String(keywords).slice(0, 50)}"`);
@@ -1808,7 +1809,8 @@ async function suggestCustomerRequestTags({ rawText = '', location = '', apiKey 
     };
   });
 
-  const resolvedKey = resolveEnvApiKey(apiKey);
+// Müşteri ekranı yalnızca Railway ortam değişkenindeki API anahtarını kullanır
+  const resolvedKey = resolveEnvApiKey('');
   const detected = detectProviderFromKey(resolvedKey);
 
   if (detected.provider === 'mock') {
