@@ -16,7 +16,7 @@ import { safeArray, safeString, safeLower, getKeywordMetrics, extractAddress, cl
 import ProviderDashboardAkanTalep from './ProviderDashboard_AkanTalep';
 import TrackerDashboardAkanTalep from './TrackerDashboard_AkanTalep';
 
-const APP_VERSION = 'v1.4.2';
+const APP_VERSION = 'v1.4.5';
 const AI_KEY_STORAGE = 'mobool_ai_api_key';
 const MAX_KEYWORD_CHARS = 1000;
 const MAX_KEYWORD_COUNT = 50;
@@ -68,12 +68,12 @@ function detectAiProvider(rawKey) {
       valid: true
     };
   }
-  if (key.startsWith('sk-')) {
+ if (key.startsWith('sk-')) {
     return {
       id: 'openai',
-      label: 'OpenAI (Web Arama)',
-      model: 'gpt-5-mini',
-      badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+      label: 'OpenAI (Hızlı Web Arama)',
+      model: 'gpt-4.1-mini',
+      badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
       valid: true
     };
   }

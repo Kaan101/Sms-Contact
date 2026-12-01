@@ -4,6 +4,10 @@ const { pool } = require('../config/db');
 // Railway ENV üzerinden API key okuma pasif; yalnızca Admin ekranından girilen anahtar kullanılır.
 const ALLOW_RAILWAY_ENV_AI_KEY = false;
 
+// Tekrar sorgularda anında yanıt için 10 dakikalık bellek önbelleği
+const searchResultCache = new Map();
+const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
+
 function trLower(str) {
   return String(str || '').toLocaleLowerCase('tr-TR').trim();
 }
@@ -49,7 +53,7 @@ function detectProviderFromKey(rawKey = '') {
     return { provider: 'openrouter', label: 'OpenRouter', model: 'google/gemini-2.5-flash' };
   }
   if (key.startsWith('sk-')) {
-    return { provider: 'openai', label: 'OpenAI (Web Arama)', model: 'gpt-5-mini' };
+    return { provider: 'openai', label: 'OpenAI (Hızlı Web Arama)', model: 'gpt-4.1-mini' };
   }
   if (key.startsWith('gsk_')) {
     return { provider: 'groq', label: 'Groq (Llama 3.3)', model: 'llama-3.3-70b-versatile' };
@@ -58,7 +62,7 @@ function detectProviderFromKey(rawKey = '') {
 }
 
 // =====================================================================
-// HAFİF FORMATLAMA (KISA HATLAR: 153, 112, 444 VE GSM DAHİL KORUNUR)
+// İLETİŞİM BİLGİLERİNİ AYRIŞTIRMA (CEP / SABİT / KISA HAT / E-POSTA)
 // =====================================================================
 
 function cleanContactText(raw) {
@@ -81,6 +85,79 @@ function normalizeWebsiteUrl(raw) {
   if (/^https?:\/\//i.test(str)) return str;
   if (/^[a-z0-9.-]+\.[a-z]{2,}/i.test(str)) return `https://${str}`;
   return '';
+}
+
+function formatStandardTurkishNumber(raw) {
+  const str = cleanContactText(raw);
+  if (!str) return { type: 'none', formatted: '' };
+
+  let digits = str.replace(/\D/g, '');
+  if (!digits) return { type: 'none', formatted: '' };
+
+  if (digits.startsWith('0090') && digits.length === 14) digits = digits.slice(4);
+  else if (digits.startsWith('90') && digits.length === 12) digits = digits.slice(2);
+  else if (digits.startsWith('0') && digits.length === 11) digits = digits.slice(1);
+
+  // GSM (5xx xxx xx xx)
+  if (/^5\d{9}$/.test(digits)) {
+    return {
+      type: 'mobile',
+      formatted: `0${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 8)} ${digits.slice(8, 10)}`
+    };
+  }
+
+  // Sabit hat veya 0850 (2xx, 3xx, 4xx, 850)
+  if (/^[2348]\d{9}$/.test(digits)) {
+    return {
+      type: 'landline',
+      formatted: `0${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 8)} ${digits.slice(8, 10)}`
+    };
+  }
+
+  // 444 çağrı merkezi
+  if (/^444\d{4}$/.test(digits)) {
+    return {
+      type: 'landline',
+      formatted: `444 ${digits.slice(3, 4)} ${digits.slice(4, 7)}`
+    };
+  }
+
+  // Kısa hatlar (153, 112, 185, 186 vb.)
+  if (/^1\d{2}$/.test(digits)) {
+    return { type: 'short', formatted: digits };
+  }
+
+  return { type: 'other', formatted: str };
+}
+
+function normalizeContactFields(item = {}) {
+  const candidates = [item.mobile, item.landline, item.phone]
+    .flatMap((v) => String(v || '').split(/[,;/|]+/))
+    .map((v) => v.trim())
+    .filter(Boolean);
+
+  let mobile = '';
+  let landline = '';
+  let phone = '';
+
+  for (const raw of candidates) {
+    const parsed = formatStandardTurkishNumber(raw);
+    if (parsed.type === 'mobile' && !mobile) {
+      mobile = parsed.formatted;
+    } else if (parsed.type === 'landline' && !landline) {
+      landline = parsed.formatted;
+    } else if ((parsed.type === 'short' || parsed.type === 'other') && !phone) {
+      phone = parsed.formatted;
+    }
+  }
+
+  return {
+    mobile,
+    landline,
+    phone,
+    email: cleanEmailText(item.email),
+    website: normalizeWebsiteUrl(item.website)
+  };
 }
 
 function parseJsonSafely(rawText) {
@@ -109,34 +186,31 @@ function parseJsonSafely(rawText) {
 function buildDirectTop5Prompt({ keywords, location, cleanTags }) {
   const locText = location.trim() || 'İstanbul, Türkiye';
   const kwText = keywords.trim() || cleanTags.join(', ') || 'Genel talep';
-  const tagLine = cleanTags.length ? `Mevcut Etiketler: ${cleanTags.join(', ')}` : '';
+  const tagLine = cleanTags.length ? `Etiketler: ${cleanTags.join(', ')}` : '';
 
   return [
-    'Sen Türkiye için akıllı talep ve bildirim yönlendirme asistanısın.',
     `Lokasyon: ${locText}`,
-    `Açık Talep / Bildirim: "${kwText}"`,
+    `Talep/Bildirim: "${kwText}"`,
     tagLine,
     '',
-    'GÖREVİN:',
-    '1) Önce bu talebin/bildirimin kimin sorumluluğunda olduğunu belirle (Kamu/Belediye mi, Özel Sektör mü, yoksa ikisi birden mi?) ve doğru kategoriyi + etiketi çıkar.',
-    '   - KAMU / BELEDİYE ÖRNEKLERİ: "Tabela düşmüş", "Trafik levhası devrilmiş", "Sokak lambası yanmıyor", "Kaldırım bozuk", "Çöp toplanmıyor", "Su patladı" gibi kamusal bildirimlerde mutlaka o lokasyonun İLÇE BELEDİYESİ (ve ilgili birimi: Zabıta / Fen İşleri / Çözüm Merkezi), BÜYÜKŞEHİR BELEDİYESİ (örn. İBB Beyaz Masa / Alo 153), gerekiyorsa Karayolları / Emniyet gibi yetkili kamu kurumlarını listele. İşyeri/reklam tabelası gibi özel sektör de ilgileniyorsa özel sağlayıcı ekle.',
-    '   - ÖZEL SEKTÖR ÖRNEKLERİ: "Kiralık daire / ev" -> Emlak etiketi koy ve o bölgedeki gerçek Emlak Ofislerini listele; "Kombi su akıtıyor" -> Kombi Servisi; "Musluk tamiri" -> Su Tesisatçısı. İlan portalları (sahibinden, hepsiemlak, armut vb.) yerine doğrudan muhatap kurum/işletmeleri getir.',
-    '   - ACİL TEHLİKE KONTROLÜ: Bildirim can veya mal güvenliğini tehdit ediyorsa (düşmüş/sarkan tabela, elektrik kaçağı, gaz kokusu, yangın, yol çökmesi vb.) "isEmergency": true yap ve kısa bir uyarı yaz.',
-    '2) Web aramasıyla bu talep için EN UYGUN İLK 5 muhatabı (kurum veya yerel işletme) ve gerçek iletişim bilgilerini (telefon/kısa hat/cep, sabit hat, e-posta, web sitesi) getir.',
-    '3) Bulamadığın iletişim bilgisini uydurma, "" bırak. SADECE geçerli JSON döndür, başka hiçbir metin yazma.',
+    'Görev: Web aramasıyla bu talebin muhatabı olan EN UYGUN İLK 5 kurum veya yerel işletmeyi ve tüm iletişim bilgilerini (cep, sabit tel, kısa hat, e-posta, web) SADECE geçerli JSON olarak döndür.',
+    '- Belediye/kamu bildirimi ise (tabela düşmüş, trafik levhası, sokak lambası, kaldırım, çöp vb.): ilgili İLÇE BELEDİYESİ (Zabıta/Fen İşleri/Çözüm Merkezi), BÜYÜKŞEHİR BELEDİYESİ (ör. İBB Alo 153) ve gerekirse Karayolları/özel sağlayıcıyı getir.',
+    '- Özel sektör talebi ise (kiralık daire -> Emlak Ofisleri, kombi arıza -> Kombi Servisi vb.): ilan portallarını (sahibinden, hepsiemlak, armut) değil doğrudan gerçek yerel işletmeleri getir.',
+    '- Can/mal güvenliği riski varsa "isEmergency": true yap.',
+    '- Bulamadığın iletişim alanı için "" yaz, asla uydurma.',
     '',
-    'JSON ŞEMASI:',
-    '{"analysis":{"scope":"KAMU veya OZEL_SEKTOR veya KARMA","mainCategory":"Ana Kategori (örn: Belediye veya Emlak)","subCategory":"Alt Kategori (örn: Kent Altyapısı veya Kiralık Konut)","suggestedTag":"Önerilen Etiket","isEmergency":false,"emergencyNote":""},"results":[{"name":"Kurum veya Firma Adı","entityType":"KAMU veya OZEL","phone":"Cep tel veya çağrı merkezi/kısa hat (örn 153, 444..., 05xx...)","landline":"Varsa diğer/sabit telefon","email":"Varsa e-posta","website":"Varsa https://...","location":"İlçe, İl","matchedTag":"Etiket","source":"Kaynak","reason":"Neden yetkili/uygun (1 kısa cümle)"}]}'
+    'JSON Şeması:',
+    '{"analysis":{"scope":"KAMU|OZEL_SEKTOR|KARMA","mainCategory":"Ana Kategori","subCategory":"Alt Kategori","suggestedTag":"Etiket","isEmergency":false,"emergencyNote":""},"results":[{"name":"Kurum/Firma Adı","entityType":"KAMU|OZEL","mobile":"05xx... veya boş","landline":"02xx/03xx/04xx/0850/444... veya boş","phone":"153/112 kısa hat veya diğer tel","email":"... veya boş","website":"https://... veya boş","location":"İlçe, İl","matchedTag":"Etiket","reason":"Kısa gerekçe"}]}'
   ].filter(Boolean).join('\n');
 }
 
 function buildCompactFormatterPrompt(rawText, location) {
   return [
-    'Aşağıdaki araştırma notundan en uygun İLK 5 kurum/işletmeyi ve analiz özetini SADECE geçerli JSON olarak çıkar.',
-    'Şema: {"analysis":{"scope":"KAMU|OZEL_SEKTOR|KARMA","mainCategory":"","subCategory":"","suggestedTag":"","isEmergency":false,"emergencyNote":""},"results":[{"name":"","entityType":"KAMU|OZEL","phone":"","landline":"","email":"","website":"","location":"","matchedTag":"","source":"","reason":""}]}',
+    'Metinden en uygun İLK 5 kurum/işletmeyi ve analizi SADECE JSON döndür.',
+    'Şema: {"analysis":{"scope":"KAMU|OZEL_SEKTOR|KARMA","mainCategory":"","subCategory":"","suggestedTag":"","isEmergency":false,"emergencyNote":""},"results":[{"name":"","entityType":"KAMU|OZEL","mobile":"","landline":"","phone":"","email":"","website":"","location":"","matchedTag":"","reason":""}]}',
     `Lokasyon: ${location || 'Türkiye'}`,
     '',
-    String(rawText || '').slice(0, 5000)
+    String(rawText || '').slice(0, 4500)
   ].join('\n');
 }
 
@@ -152,7 +226,7 @@ async function fetchOpenAIWithRetry(url, apiKey, payload, maxRetries = 1) {
     if (res.status === 429 && attempt < maxRetries) {
       const msg = String(data?.error?.message || '');
       const waitMatch = msg.match(/try again in\s+([\d.]+)s/i);
-      const waitMs = waitMatch ? Math.min(Math.ceil(parseFloat(waitMatch[1]) * 1000) + 400, 10000) : 6000;
+      const waitMs = waitMatch ? Math.min(Math.ceil(parseFloat(waitMatch[1]) * 1000) + 300, 8000) : 5000;
       console.warn(`[OPENAI 429] ${waitMs}ms beklenip tekrar deneniyor...`);
       await new Promise((resolve) => setTimeout(resolve, waitMs));
       continue;
@@ -188,7 +262,7 @@ async function callProviderJson({ provider, apiKey, model, prompt }) {
   if (provider === 'openai') {
     const data = await fetchOpenAIWithRetry('https://api.openai.com/v1/chat/completions', apiKey, {
       model,
-      reasoning_effort: 'low',
+      temperature: 0.1,
       response_format: { type: 'json_object' },
       messages: [{ role: 'user', content: prompt }]
     });
@@ -205,7 +279,7 @@ async function callProviderJson({ provider, apiKey, model, prompt }) {
       },
       body: JSON.stringify({
         model,
-        max_tokens: 2000,
+        max_tokens: 1500,
         messages: [{ role: 'user', content: prompt }]
       })
     });
@@ -247,7 +321,8 @@ async function runFastProviderSearch({ provider, apiKey, model, prompt, location
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
         tools: [{ google_search: {} }],
         generationConfig: {
-          temperature: 0.15,
+          temperature: 0.1,
+          maxOutputTokens: 1200,
           thinkingConfig: { thinkingBudget: 0 }
         }
       })
@@ -269,9 +344,10 @@ async function runFastProviderSearch({ provider, apiKey, model, prompt, location
   if (provider === 'openai') {
     const data = await fetchOpenAIWithRetry('https://api.openai.com/v1/responses', apiKey, {
       model,
-      reasoning: { effort: 'low' },
+      temperature: 0.1,
       tools: [{ type: 'web_search', search_context_size: 'low' }],
-      max_output_tokens: 1400,
+      text: { format: { type: 'json_object' } },
+      max_output_tokens: 900,
       input: prompt
     });
 
@@ -299,7 +375,7 @@ async function runFastProviderSearch({ provider, apiKey, model, prompt, location
   return parseJsonSafely(jsonText);
 }
 
-async function searchProvidersByRequest({ keywords = '', location = '', tags = [], apiKey = '' }) {
+async function searchProvidersByRequest({ keywords = '', location = '', tags = [], apiKey = '', forceRefresh = false }) {
   const startedAt = Date.now();
   const cleanTags = normalizeTags(tags);
   const resolvedKey = resolveAdminApiKey(apiKey);
@@ -307,6 +383,17 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
 
   if (detected.provider === 'none') {
     throw new Error('WOZ AI araması için Admin Paneli → Ayarlar sekmesinden geçerli bir API anahtarı (Gemini AIza... veya OpenAI sk-proj-...) girip kaydedin.');
+  }
+
+  const cacheKey = `${detected.provider}:${trLower(location)}:${trLower(keywords)}:${trLower(cleanTags.join(','))}`;
+  if (!forceRefresh && searchResultCache.has(cacheKey)) {
+    const cached = searchResultCache.get(cacheKey);
+    if (Date.now() - cached.savedAt < SEARCH_CACHE_TTL_MS) {
+      const durationMs = Math.max(1, Date.now() - startedAt);
+      console.log(`[AGENT SEARCH CACHE HIT] ${cached.payload.count} sonuç (${durationMs}ms)`);
+      return { ...cached.payload, durationMs, cached: true };
+    }
+    searchResultCache.delete(cacheKey);
   }
 
   console.log(`[AGENT SEARCH] provider=${detected.provider} model=${detected.model} loc="${location}" kw="${String(keywords).slice(0, 60)}"`);
@@ -333,19 +420,22 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
   const rawList = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.results) ? parsed.results : []);
   const fallbackTag = analysis.suggestedTag || cleanTags[0] || 'Genel';
 
-  // Hiçbir filtreleme yapmadan doğrudan en uygun ilk 5 seçeneği temizleyip dön
-  const results = rawList.slice(0, 5).map((item, idx) => ({
-    name: String(item?.name || `Öneri ${idx + 1}`).trim(),
-    entityType: String(item?.entityType || (analysis.scope === 'KAMU' ? 'KAMU' : 'OZEL')).toUpperCase(),
-    phone: cleanContactText(item?.phone),
-    landline: cleanContactText(item?.landline),
-    email: cleanEmailText(item?.email),
-    website: normalizeWebsiteUrl(item?.website),
-    location: String(item?.location || location || 'Belirtilen Bölge').trim(),
-    matchedTag: String(item?.matchedTag || fallbackTag).replace(/^#/, '').trim(),
-    source: String(item?.source || 'Web Arama').trim(),
-    reason: String(item?.reason || 'Talep ile doğrudan ilgili muhatap').trim()
-  }));
+  const results = rawList.slice(0, 5).map((item, idx) => {
+    const contacts = normalizeContactFields(item);
+    return {
+      name: String(item?.name || `Öneri ${idx + 1}`).trim(),
+      entityType: String(item?.entityType || (analysis.scope === 'KAMU' ? 'KAMU' : 'OZEL')).toUpperCase(),
+      mobile: contacts.mobile,
+      landline: contacts.landline,
+      phone: contacts.phone,
+      email: contacts.email,
+      website: contacts.website,
+      location: String(item?.location || location || 'Belirtilen Bölge').trim(),
+      matchedTag: String(item?.matchedTag || fallbackTag).replace(/^#/, '').trim(),
+      source: String(item?.source || 'Web Arama').trim(),
+      reason: String(item?.reason || 'Talep ile doğrudan ilgili muhatap').trim()
+    };
+  });
 
   if (results.length === 0) {
     throw new Error('AI bu talep için uygun bir muhatap döndürmedi. Lütfen talep metnini kontrol edip tekrar deneyin.');
@@ -354,16 +444,20 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
   const durationMs = Date.now() - startedAt;
   console.log(`[AGENT SEARCH DONE] ${results.length} sonuç (${analysis.mainCategory || '-'}) ${durationMs}ms`);
 
-  return {
+  const responsePayload = {
     mode: 'live',
     provider: detected.provider,
     providerLabel: detected.label,
     model: detected.model,
     durationMs,
+    cached: false,
     analysis,
     count: results.length,
     results
   };
+
+  searchResultCache.set(cacheKey, { savedAt: Date.now(), payload: responsePayload });
+  return responsePayload;
 }
 
 // =====================================================================
@@ -698,8 +792,11 @@ async function saveOrUpdateProvider({ candidate, request }) {
   if (schema.size === 0) throw new Error('service_providers tablosu bulunamadı.');
 
   const name = String(candidate.name || 'AI Önerilen Sağlayıcı').trim();
-  const primaryPhone = normalizePhoneForStorage(candidate.phone) || normalizePhoneForStorage(candidate.landline);
-  const secondaryLandline = cleanContactText(candidate.landline);
+  const mobilePhone = normalizePhoneForStorage(candidate.mobile);
+  const landlinePhone = normalizePhoneForStorage(candidate.landline);
+  const generalPhone = normalizePhoneForStorage(candidate.phone);
+  const primaryPhone = mobilePhone || landlinePhone || generalPhone;
+
   const validEmail = cleanEmailText(candidate.email) || null;
   const location = String(candidate.location || request?.location || '').trim();
   const { city, district } = parseCityDistrict(location);
@@ -797,7 +894,8 @@ async function saveOrUpdateProvider({ candidate, request }) {
   }
   if (schema.has('communication_channels')) {
     const channels = [];
-    if (primaryPhone) channels.push('PHONE', 'SMS');
+    if (mobilePhone) channels.push('PHONE', 'SMS', 'WHATSAPP');
+    else if (primaryPhone) channels.push('PHONE');
     if (validEmail) channels.push('EMAIL');
     record.communication_channels = formatArrayForColumn(schema.get('communication_channels'), channels.length ? channels : ['PHONE', 'EMAIL']);
   }
@@ -810,7 +908,9 @@ async function saveOrUpdateProvider({ candidate, request }) {
   if (schema.has('description')) {
     const descParts = [
       reasonText,
-      secondaryLandline ? `Diğer Tel: ${secondaryLandline}` : '',
+      cleanContactText(candidate.mobile) ? `Cep: ${cleanContactText(candidate.mobile)}` : '',
+      cleanContactText(candidate.landline) ? `Sabit: ${cleanContactText(candidate.landline)}` : '',
+      cleanContactText(candidate.phone) ? `Hat: ${cleanContactText(candidate.phone)}` : '',
       candidate.website ? `Web: ${candidate.website}` : '',
       sourceText ? `Kaynak: ${sourceText}` : ''
     ].filter(Boolean);
@@ -840,7 +940,10 @@ async function saveProviderAndSendOutreach({ candidate = {}, request = {}, chann
 
   const wantSms = requestedChannels.includes('SMS');
   const wantEmail = requestedChannels.includes('EMAIL');
-  const targetPhone = normalizePhoneForStorage(candidate.phone) || normalizePhoneForStorage(candidate.landline);
+  const targetPhone =
+    normalizePhoneForStorage(candidate.mobile) ||
+    normalizePhoneForStorage(candidate.phone) ||
+    normalizePhoneForStorage(candidate.landline);
   const validEmail = cleanEmailText(candidate.email) || null;
 
   if (wantSms && !wantEmail && !targetPhone) {
