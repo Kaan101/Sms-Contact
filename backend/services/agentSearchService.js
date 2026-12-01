@@ -370,26 +370,6 @@ if (provider === 'openai') {
     }
   }
 
-    let rawText = data.output_text || '';
-    if (!rawText) {
-      const chunks = [];
-      for (const item of data.output || []) {
-        for (const part of item.content || []) {
-          if (part.text) chunks.push(part.text);
-        }
-      }
-      rawText = chunks.join('\n').trim();
-    }
-    if (!rawText) throw new Error('OpenAI yanıt döndürmedi.');
-
-    try {
-      return parseJsonSafely(rawText);
-    } catch {
-      const jsonText = await callProviderJson({ provider, apiKey, model, prompt: buildCompactFormatterPrompt(rawText, location) });
-      return parseJsonSafely(jsonText);
-    }
-  }
-
   const jsonText = await callProviderJson({ provider, apiKey, model, prompt });
   return parseJsonSafely(jsonText);
 }
