@@ -10,11 +10,13 @@ const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
 
 const DEFAULT_OUTREACH_TEMPLATES = {
   outreach_sms_template:
-    'Merhaba {providerName}, Mobool üzerinden {location} bölgesinde "{rawText}" konulu yeni bir talep/bildirim (#REQ-{requestId}) bulunmaktadır. Dönüşünüzü rica ederiz.',
+    'Merhaba {providerName}, Mobool üzerinden {location} bölgesinde "{rawText}" konulu yeni bir talep/bildirim (#REQ-{requestId}) bulunmaktadır. {description}',
   outreach_whatsapp_template:
-    'Merhaba {providerName}, *{location}* bölgesinde *"{rawText}"* konulu yeni bir talep/bildirim (#REQ-{requestId}) açılmıştır. Müsaitlik ve dönüşünüzü rica ederiz. (Mobool)',
+    'Merhaba {providerName}, *{location}* bölgesinde *"{rawText}"* konulu yeni bir talep/bildirim (#REQ-{requestId}) açılmıştır. {description} (Mobool)',
   outreach_email_template:
-    'Sayın {providerName},\n\nMobool platformu üzerinden {location} bölgesinde "{rawText}" (#REQ-{requestId}) ile ilgili yeni bir kayıt oluşturulmuştur.\n\nBilgi ve dönüşünüzü rica ederiz.\n\nMobool Operasyon'
+    'Sayın {providerName},\n\nMobool platformu üzerinden {location} bölgesinde "{rawText}" (#REQ-{requestId}) ile ilgili yeni bir kayıt oluşturulmuştur.\n\n{description}\n\nMobool Operasyon',
+  outreach_description_template:
+    'Hizmet verebilirseniz uygunluk ve teklif/dönüş bilginizi paylaşmanızı rica ederiz.'
 };
 
 function trLower(str) {
@@ -107,7 +109,6 @@ function formatStandardTurkishNumber(raw) {
   else if (digits.startsWith('90') && digits.length === 12) digits = digits.slice(2);
   else if (digits.startsWith('0') && digits.length === 11) digits = digits.slice(1);
 
-  // GSM (5xx xxx xx xx)
   if (/^5\d{9}$/.test(digits)) {
     return {
       type: 'mobile',
@@ -115,7 +116,6 @@ function formatStandardTurkishNumber(raw) {
     };
   }
 
-  // Sabit hat veya 0850 (2xx, 3xx, 4xx, 850)
   if (/^[2348]\d{9}$/.test(digits)) {
     return {
       type: 'landline',
@@ -123,7 +123,6 @@ function formatStandardTurkishNumber(raw) {
     };
   }
 
-  // 444 çağrı merkezi
   if (/^444\d{4}$/.test(digits)) {
     return {
       type: 'landline',
@@ -131,7 +130,6 @@ function formatStandardTurkishNumber(raw) {
     };
   }
 
-  // Kısa hatlar (153, 112, 185, 186 vb.)
   if (/^1\d{2}$/.test(digits)) {
     return { type: 'short', formatted: digits };
   }
@@ -908,14 +906,17 @@ async function suggestOrMatchTags({ keywords = '', location = '', existingTags =
 // MESAJ ŞABLONU ÇÖZÜMLEYİCİ, SMS/E-POSTA SİMÜLASYONU & SAĞLAYICI KAYDI
 // =====================================================================
 
-function renderOutreachTemplate(templateStr, vars = {}) {
+function renderOutreachTemplate(templateStr, vars = {}, descriptionText = '') {
   const base = String(templateStr || '').trim() || DEFAULT_OUTREACH_TEMPLATES.outreach_sms_template;
+  const resolvedDesc = String(descriptionText || DEFAULT_OUTREACH_TEMPLATES.outreach_description_template).trim();
+
   const map = {
     '{providerName}': String(vars.providerName || '').trim(),
     '{location}': String(vars.location || 'bölgeniz').trim(),
     '{rawText}': String(vars.rawText || vars.matchedTag || 'hizmet talebi').trim(),
     '{requestId}': String(vars.requestId || '-').trim(),
-    '{entityType}': String(vars.entityType || 'OZEL').trim()
+    '{entityType}': String(vars.entityType || 'OZEL').trim(),
+    '{description}': resolvedDesc
   };
 
   return Object.entries(map).reduce(
@@ -1206,14 +1207,15 @@ async function saveProviderAndSendOutreach({ candidate = {}, request = {}, chann
     entityType: candidate.entityType || 'OZEL'
   };
   const dbTemplates = await getOutreachTemplatesFromDb();
+  const renderedDescription = renderOutreachTemplate(dbTemplates.outreach_description_template, tplVars, '');
 
   const resolvedSmsMessage =
     String(customMessage || '').trim() ||
-    renderOutreachTemplate(dbTemplates.outreach_sms_template, tplVars);
+    renderOutreachTemplate(dbTemplates.outreach_sms_template, tplVars, renderedDescription);
 
   const resolvedEmailMessage =
     String(customMessage || '').trim() ||
-    renderOutreachTemplate(dbTemplates.outreach_email_template, tplVars);
+    renderOutreachTemplate(dbTemplates.outreach_email_template, tplVars, renderedDescription);
 
   const dispatches = [];
   const warnings = [];
