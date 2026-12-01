@@ -38,6 +38,17 @@ function detectProviderFromKey(rawKey = '') {
   throw new Error('Desteklenmeyen API key formatı. Geçerli önekler: AIza..., sk-..., sk-ant-..., sk-or-..., gsk_...');
 }
 
+function resolveEnvApiKey(explicitKey = '') {
+  return String(
+    explicitKey ||
+    process.env.AI_API_KEY ||
+    process.env.GEMINI_API_KEY ||
+    process.env.OPENAI_API_KEY ||
+    process.env.ANTHROPIC_API_KEY ||
+    ''
+  ).trim();
+}
+
 // =====================================================================
 // GSM (05XX) + SABİT HAT + E-POSTA DOĞRULAMA & WEB KAZIMA
 // =====================================================================
@@ -311,7 +322,7 @@ async function enrichCandidateContacts(item) {
 }
 
 // =====================================================================
-// 1. VE 2. AŞAMA PROMPTLAR (EN YAKIN 4 + CEP TELEFONLU 4)
+// WOZ SAĞLAYICI ARAMA (EN YAKIN 4 + CEP TELEFONLU 4)
 // =====================================================================
 
 function buildResearchPrompt({ keywords, location, cleanTags, searchMode = 'nearest', excludeNames = [] }) {
@@ -400,9 +411,7 @@ function parseJsonSafely(rawText) {
 
 function normalizeResults(parsed, fallbackLocation, fallbackTag, maxItems = 8) {
   const list = Array.isArray(parsed) ? parsed : parsed?.results;
-  if (!Array.isArray(list) || list.length === 0) {
-    return [];
-  }
+  if (!Array.isArray(list) || list.length === 0) return [];
 
   return list.slice(0, maxItems).map((item, idx) => {
     const rawPhone = String(item?.phone || '').trim();
@@ -498,7 +507,6 @@ async function callProviderJson({ provider, apiKey, model, prompt }) {
 
 async function runGeminiTwoStep({ apiKey, model, researchPrompt, location, primaryTag, searchMode }) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-
   const searchRes = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
@@ -521,9 +529,7 @@ async function runGeminiTwoStep({ apiKey, model, researchPrompt, location, prima
     .map((c) => (c.web ? `${c.web.title || 'Kaynak'} (${c.web.uri || ''})` : ''))
     .filter(Boolean);
 
-  if (!researchText) {
-    throw new Error('Gemini web aramasından metin yanıtı dönmedi.');
-  }
+  if (!researchText) throw new Error('Gemini web aramasından metin yanıtı dönmedi.');
 
   const formatterPrompt = buildFormatterPrompt({ researchText, groundingSources, location, primaryTag, searchMode });
   const jsonText = await callProviderJson({ provider: 'gemini', apiKey, model, prompt: formatterPrompt });
@@ -787,7 +793,6 @@ async function runLiveSearchPass({
 
   const parsed = parseJsonSafely(jsonText);
   const baseResults = attachFallbackWebsites(normalizeResults(parsed, location, primaryTag, 8), groundingChunks);
-
   const enrichedSettled = await Promise.allSettled(baseResults.map((item) => enrichCandidateContacts(item)));
 
   return enrichedSettled
@@ -804,11 +809,9 @@ async function runLiveSearchPass({
 async function searchProvidersByRequest({ keywords = '', location = '', tags = [], apiKey = '' }) {
   const cleanTags = normalizeTags(tags);
   const primaryTag = cleanTags[0] || 'Genel';
-  const resolvedKey = String(
-    apiKey || process.env.AI_API_KEY || process.env.GEMINI_API_KEY || process.env.OPENAI_API_KEY || ''
-  ).trim();
-
+  const resolvedKey = resolveEnvApiKey(apiKey);
   const detected = detectProviderFromKey(resolvedKey);
+
   console.log(`[AGENT SEARCH] provider=${detected.provider} loc="${location}" tags=[${cleanTags.join(',')}] kw="${String(keywords).slice(0, 50)}"`);
 
   if (detected.provider === 'mock') {
@@ -879,7 +882,7 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
 }
 
 // =====================================================================
-// AKILLI ETİKETLEME & YENİ ETİKET ÖNERİSİ (SALT OKUNUR)
+// AKILLI ETİKETLEME & YENİ ETİKET ÖNERİSİ (WOZ)
 // =====================================================================
 
 const TR_STOP_WORDS = new Set([
@@ -931,7 +934,7 @@ function capitalizeTr(word) {
 function generateMockNewTags(requestText) {
   const tokens = trLower(requestText)
     .split(/[^a-zçğıöşü0-9]+/i)
-    .filter((w) => w.length >= 3 && !TR_STOP_WORDS.has(w) && !EXTRA_STOP_WORDS.has(w));
+    .filter((w) => w.length >= 2 && !TR_STOP_WORDS.has(w) && !EXTRA_STOP_WORDS.has(w));
 
   const unique = Array.from(new Set(tokens));
   const suggestions = [];
@@ -944,6 +947,7 @@ function generateMockNewTags(requestText) {
     });
   }
   for (const w of unique.slice(0, 3)) {
+    if (w.length < 3) continue;
     const label = `${capitalizeTr(w)} Hizmeti`;
     if (!suggestions.some((s) => trLower(s.tag_name) === trLower(label))) {
       suggestions.push({
@@ -1009,9 +1013,7 @@ async function suggestOrMatchTags({ keywords = '', location = '', existingTags =
     return { mode: 'rule', action: 'matched_existing', matchedTags: ruleMatches, suggestedNewTags: [] };
   }
 
-  const resolvedKey = String(
-    apiKey || process.env.AI_API_KEY || process.env.GEMINI_API_KEY || process.env.OPENAI_API_KEY || ''
-  ).trim();
+  const resolvedKey = resolveEnvApiKey(apiKey);
   const detected = detectProviderFromKey(resolvedKey);
 
   if (detected.provider === 'mock') {
@@ -1090,7 +1092,7 @@ async function suggestOrMatchTags({ keywords = '', location = '', existingTags =
 }
 
 // =====================================================================
-// SMS / E-POSTA SİMÜLASYONU VE DOĞRUDAN service_providers KAYDI
+// VERİTABANI YARDIMCILARI, SMS/E-POSTA SİMÜLASYONU VE SAĞLAYICI KAYDI
 // =====================================================================
 
 const tableSchemaCache = new Map();
@@ -1120,6 +1122,18 @@ function formatArrayForColumn(colMeta, arr) {
   if (colMeta.data_type === 'array' || colMeta.udt_name.startsWith('_')) return list;
   if (colMeta.data_type === 'jsonb' || colMeta.data_type === 'json') return JSON.stringify(list);
   return list.join(', ');
+}
+
+function toSafeArray(val) {
+  if (Array.isArray(val)) return val.map((v) => String(v || '').trim()).filter(Boolean);
+  if (typeof val === 'string' && val.trim()) {
+    try {
+      const parsed = JSON.parse(val);
+      if (Array.isArray(parsed)) return parsed.map((v) => String(v || '').trim()).filter(Boolean);
+    } catch {}
+    return val.split(',').map((v) => v.trim()).filter(Boolean);
+  }
+  return [];
 }
 
 function normalizePhone10(raw) {
@@ -1267,16 +1281,13 @@ async function saveOrUpdateProvider({ candidate, request }) {
       updates.push(`phone = $${values.length}`);
     }
     if (schema.has('service_keywords')) {
-      const existingKw = Array.isArray(existing.service_keywords)
-        ? existing.service_keywords
-        : String(existing.service_keywords || '').split(',').filter(Boolean);
+      const existingKw = toSafeArray(existing.service_keywords);
       const nextKeywords = cleanStringArray([...existingKw, ...finalKeywords]).slice(0, 50);
       values.push(formatArrayForColumn(schema.get('service_keywords'), nextKeywords));
       updates.push(`service_keywords = $${values.length}`);
     }
     if (schema.has('tags') && mergedTags.length > 0) {
-      const existingTags = Array.isArray(existing.tags) ? existing.tags : [];
-      const nextTags = Array.from(new Set([...existingTags, ...mergedTags]));
+      const nextTags = Array.from(new Set([...toSafeArray(existing.tags), ...mergedTags]));
       values.push(formatArrayForColumn(schema.get('tags'), nextTags));
       updates.push(`tags = $${values.length}`);
     }
@@ -1426,18 +1437,6 @@ async function saveProviderAndSendOutreach({ candidate = {}, request = {}, chann
 // =====================================================================
 // SAĞLAYICI PROFİL & AYARLAR (OKUMA / GÜNCELLEME)
 // =====================================================================
-
-function toSafeArray(val) {
-  if (Array.isArray(val)) return val.map((v) => String(v || '').trim()).filter(Boolean);
-  if (typeof val === 'string' && val.trim()) {
-    try {
-      const parsed = JSON.parse(val);
-      if (Array.isArray(parsed)) return parsed.map((v) => String(v || '').trim()).filter(Boolean);
-    } catch {}
-    return val.split(',').map((v) => v.trim()).filter(Boolean);
-  }
-  return [];
-}
 
 function formatProviderProfileRow(row) {
   if (!row) return null;
@@ -1726,9 +1725,205 @@ async function reviseOfferAndReturnToPool({
   }
 }
 
+// =====================================================================
+// MÜŞTERİ TALEBİ İÇİN AI ETİKET + ANAHTAR KELİME ÖNERİSİ & OTOMATİK KAYIT
+// =====================================================================
+
+let resolvedTagsTableName = null;
+
+async function resolveTagsTable() {
+  if (resolvedTagsTableName) return resolvedTagsTableName;
+  const res = await pool.query(
+    `SELECT table_name FROM information_schema.tables
+     WHERE table_schema = 'public' AND table_name IN ('lookup_tags', 'tags')
+     ORDER BY CASE WHEN table_name = 'lookup_tags' THEN 0 ELSE 1 END
+     LIMIT 1`
+  );
+  resolvedTagsTableName = res.rows[0]?.table_name || 'lookup_tags';
+  return resolvedTagsTableName;
+}
+
+async function fetchActiveTagsFromDb() {
+  try {
+    const tableName = await resolveTagsTable();
+    const schema = await getTableSchema(tableName);
+    if (schema.size === 0) return [];
+
+    const whereClause = schema.has('is_active') ? 'WHERE is_active IS NOT FALSE' : '';
+    const res = await pool.query(`SELECT * FROM ${tableName} ${whereClause} ORDER BY id ASC`);
+    return res.rows
+      .map((row) => ({
+        id: row.id,
+        tag_name: String(row.tag_name || row.name || '').replace(/^#/, '').trim(),
+        keywords: toSafeArray(row.keywords)
+      }))
+      .filter((t) => t.tag_name && !/^genel[_\s-]*bildirim$/i.test(t.tag_name));
+  } catch (err) {
+    console.warn('[CUSTOMER TAGS] DB etiket okuma uyarısı:', err.message);
+    return [];
+  }
+}
+
+function buildCustomerTagPrompt({ rawText, location, existingTags }) {
+  const existingLines = existingTags.length
+    ? existingTags.map((t) => `- ${t.tag_name} (anahtar kelimeler: ${(t.keywords || []).join(', ') || '-'})`).join('\n')
+    : '(Henüz kayıtlı etiket yok)';
+
+  return [
+    'Sen Türkiye hizmet ve ilan pazaryeri için akıllı etiket (tag) ve anahtar kelime üreticisisin.',
+    `Müşteri Talep Metni: "${rawText}"`,
+    location ? `Lokasyon: "${location}"` : '',
+    '',
+    'Sistemdeki MEVCUT Etiketler:',
+    existingLines,
+    '',
+    'KURALLAR:',
+    '1) Asla "GENEL_BILDIRIM" veya "Genel Bildirim" gibi genel/anlamsız bir etiket üretme.',
+    '2) Önce talebin anlamını tam karşılayan mevcut etiket varsa onu "suggestions" içine "isExisting": true ile ekle.',
+    '3) Mevcut etiketler tam karşılamıyorsa (ör. "Kiralık Ev" için emlak/kiralık etiketi yoksa), talebi en doğru tanımlayan 3 adet net Türkçe etiket ve her biri için 4-6 adet arama/eşleşme anahtar kelimesi (küçük harf) üret ("isExisting": false).',
+    '4) Örnek: Talep "Kiralık Ev" ise -> tag_name: "Kiralık Ev", keywords: ["kiralık ev", "kiralık daire", "ev kiralama", "emlak", "emlakçı"].',
+    '',
+    'Sadece geçerli JSON döndür:',
+    '{"suggestions":[{"tag_name":"Etiket Adı","keywords":["kelime1","kelime2","kelime3","kelime4"],"isExisting":false,"reason":"Kısa açıklama"}]}'
+  ].filter(Boolean).join('\n');
+}
+
+async function suggestCustomerRequestTags({ rawText = '', location = '', apiKey = '' }) {
+  const cleanText = String(rawText || '').trim();
+  if (cleanText.length < 2) {
+    return { mode: 'empty', suggestions: [] };
+  }
+
+  const existingTags = await fetchActiveTagsFromDb();
+  const existingMap = new Map(existingTags.map((t) => [trLower(t.tag_name), t]));
+
+  const ruleMatchedNames = matchExistingTagsByRules(cleanText, existingTags);
+  const ruleSuggestions = ruleMatchedNames.map((name) => {
+    const found = existingMap.get(trLower(name));
+    return {
+      tag_name: found?.tag_name || name,
+      keywords: found?.keywords?.length ? found.keywords : [trLower(name)],
+      isExisting: true,
+      reason: 'Sistemdeki mevcut etiketle eşleşti'
+    };
+  });
+
+  const resolvedKey = resolveEnvApiKey(apiKey);
+  const detected = detectProviderFromKey(resolvedKey);
+
+  if (detected.provider === 'mock') {
+    const mockNew = ruleSuggestions.length >= 2
+      ? []
+      : generateMockNewTags(cleanText).map((s) => ({ ...s, isExisting: false }));
+
+    return {
+      mode: 'mock',
+      providerLabel: detected.label,
+      model: detected.model,
+      suggestions: [...ruleSuggestions, ...mockNew].slice(0, 4)
+    };
+  }
+
+  const prompt = buildCustomerTagPrompt({ rawText: cleanText, location, existingTags });
+  const rawJson = await callProviderJson({ provider: detected.provider, apiKey: resolvedKey, model: detected.model, prompt });
+  const parsed = parseJsonSafely(rawJson);
+  const aiRawList = Array.isArray(parsed?.suggestions) ? parsed.suggestions : [];
+
+  const normalizedAi = aiRawList
+    .map((item) => {
+      const tagName = String(item?.tag_name || item?.name || '').replace(/^#/, '').trim();
+      if (!tagName || /^genel[_\s-]*bildirim$/i.test(tagName)) return null;
+      const existingObj = existingMap.get(trLower(tagName));
+      const aiKws = cleanStringArray(item?.keywords || []);
+      const mergedKws = existingObj
+        ? cleanStringArray([...existingObj.keywords, ...aiKws, tagName]).slice(0, 12)
+        : (aiKws.length ? cleanStringArray([tagName, ...aiKws]).slice(0, 8) : [trLower(tagName)]);
+
+      return {
+        tag_name: existingObj ? existingObj.tag_name : tagName,
+        keywords: mergedKws,
+        isExisting: Boolean(existingObj),
+        reason: String(item?.reason || (existingObj ? 'Mevcut etiket eşleşmesi' : 'AI tarafından önerildi')).trim()
+      };
+    })
+    .filter(Boolean);
+
+  const seen = new Set();
+  const finalSuggestions = [];
+  for (const item of [...ruleSuggestions, ...normalizedAi]) {
+    const key = trLower(item.tag_name);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    finalSuggestions.push(item);
+    if (finalSuggestions.length >= 4) break;
+  }
+
+  return {
+    mode: 'live',
+    providerLabel: detected.label,
+    model: detected.model,
+    suggestions: finalSuggestions.length
+      ? finalSuggestions
+      : generateMockNewTags(cleanText).map((s) => ({ ...s, isExisting: false }))
+  };
+}
+
+async function confirmAndSaveTag({ tag_name, keywords = [] }) {
+  const cleanName = String(tag_name || '').replace(/^#/, '').trim();
+  if (!cleanName || /^genel[_\s-]*bildirim$/i.test(cleanName)) {
+    const err = new Error('Geçerli bir etiket adı gerekli.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const tableName = await resolveTagsTable();
+  const schema = await getTableSchema(tableName);
+  if (schema.size === 0) throw new Error(`${tableName} tablosu bulunamadı.`);
+
+  const nameCol = schema.has('tag_name') ? 'tag_name' : 'name';
+  const cleanKws = cleanStringArray([
+    cleanName,
+    ...(Array.isArray(keywords) ? keywords : String(keywords || '').split(','))
+  ]).slice(0, 25);
+
+  const existingRes = await pool.query(
+    `SELECT * FROM ${tableName} WHERE LOWER(${nameCol}) = LOWER($1) LIMIT 1`,
+    [cleanName]
+  );
+
+  if (existingRes.rows.length > 0) {
+    const existing = existingRes.rows[0];
+    if (schema.has('keywords')) {
+      const mergedKws = cleanStringArray([...toSafeArray(existing.keywords), ...cleanKws]).slice(0, 30);
+      const updRes = await pool.query(
+        `UPDATE ${tableName} SET keywords = $1 WHERE id = $2 RETURNING *`,
+        [formatArrayForColumn(schema.get('keywords'), mergedKws), existing.id]
+      );
+      return { status: 'UPDATED', tag: updRes.rows[0] };
+    }
+    return { status: 'EXISTING', tag: existing };
+  }
+
+  const record = { [nameCol]: cleanName };
+  if (schema.has('keywords')) record.keywords = formatArrayForColumn(schema.get('keywords'), cleanKws);
+  if (schema.has('is_active')) record.is_active = true;
+
+  const cols = Object.keys(record);
+  const placeholders = cols.map((_, idx) => `$${idx + 1}`).join(', ');
+  const insRes = await pool.query(
+    `INSERT INTO ${tableName} (${cols.join(', ')}) VALUES (${placeholders}) RETURNING *`,
+    cols.map((c) => record[c])
+  );
+
+  console.log(`[CUSTOMER TAG SAVED] #${cleanName} -> ${tableName} (keywords: ${cleanKws.join(', ')})`);
+  return { status: 'CREATED', tag: insRes.rows[0] };
+}
+
 module.exports = {
   searchProvidersByRequest,
   suggestOrMatchTags,
+  suggestCustomerRequestTags,
+  confirmAndSaveTag,
   saveProviderAndSendOutreach,
   getProviderProfile,
   updateProviderProfile,

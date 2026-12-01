@@ -19,6 +19,7 @@ import {
 } from '../../../core/utils/helpers';
 import { UniversalMapController, SharedMapClickHandler } from '../../components/maps/MapComponents';
 import CustomListsManager from '../../components/common/CustomListsManager';
+import CustomerTagSuggester from '../../components/common/CustomerTagSuggester';
 
 class SafeDashboardBoundary extends Component {
   constructor(props) {
@@ -79,6 +80,8 @@ function CustomerDashboardContent() {
 
   const [step, setStep] = useState('INPUT');
   const [queryText, setQueryText] = useState('');
+  const [selectedTags, setSelectedTags] = useState([]);
+  const [selectedKeywords, setSelectedKeywords] = useState([]);
   const [disambiguationData, setDisambiguationData] = useState(null);
   
   const [requestType, setRequestType] = useState('TALEP');
@@ -169,6 +172,12 @@ function CustomerDashboardContent() {
     setActionLoadingKey(actionKey);
 
     setQueryText(pastReq.raw_text || '');
+    const pastTags = safeArray(pastReq.tags)
+      .map(t => String(t || '').replace(/^#/, '').trim())
+      .filter(t => t && !/^genel[_\s-]*bildirim$/i.test(t));
+    setSelectedTags(pastTags);
+    setSelectedKeywords([]);
+
     if (pastReq.request_type) setRequestType(pastReq.request_type);
 
     if (pastReq.deadline_datetime && pastReq.created_at) {
@@ -388,15 +397,19 @@ function CustomerDashboardContent() {
         location: backendLocation, 
         isUrgent, 
         deadlineDatetime: deadlineDatetimeISO, 
-        requestType 
+        requestType,
+        tags: selectedTags,
+        keywords: selectedKeywords
       });
       
       if (response.data && response.data.status === 'success') {
         setSuccessMessage('Talebiniz başarıyla alındı! Eşleştirme başlıyor...');
-        setSuccessTags(response.data.detectedTags || []);
+        setSuccessTags(response.data.detectedTags?.length ? response.data.detectedTags : selectedTags);
         setIsActiveCustomerRequestsOpen(true);
 
         setQueryText(''); 
+        setSelectedTags([]);
+        setSelectedKeywords([]);
         setDeadlineDate(''); 
         setDeadlineTime('23:59'); 
         setContactEmail(''); 
@@ -615,7 +628,7 @@ function CustomerDashboardContent() {
         <h2 className="text-xl font-extrabold text-neutral-950 flex items-center gap-2">
           <span>Müşteri Paneli</span>
           <span className="text-[10px] font-mono bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full font-bold">
-            v2.9.2-GLOBAL-BIDDING
+            v2.9.3-AI-TAGS
           </span>
         </h2>
         <div className="flex items-center gap-1 bg-neutral-100 p-1 rounded-xl border text-xs font-semibold">
@@ -690,8 +703,17 @@ function CustomerDashboardContent() {
                       <ChevronDown size={16} />
                     </button>
                   </div>
+
+                  {/* AI Kategori & Etiket Önerisi (Railway AI_API_KEY) */}
+                  <CustomerTagSuggester
+                    rawText={queryText}
+                    location={locationValue}
+                    selectedTags={selectedTags}
+                    onChangeSelectedTags={setSelectedTags}
+                    onChangeSelectedKeywords={setSelectedKeywords}
+                  />
                    
-                  <div className="flex flex-wrap items-start gap-4 px-2 pb-3 pt-1 text-[11px] font-mono text-neutral-500">
+                  <div className="flex flex-wrap items-start gap-4 px-2 pb-3 pt-2 text-[11px] font-mono text-neutral-500">
                     <div className="flex flex-col leading-tight">
                       <span className="flex items-center space-x-1">
                         <MapPin size={12} className="text-neutral-700"/>
@@ -707,6 +729,13 @@ function CustomerDashboardContent() {
                         {requestType === 'TALEP' ? <FileText size={11} className="text-blue-600" /> : <Bell size={11} className="text-amber-500" />}
                         {requestType === 'TALEP' ? 'Talep' : 'Bildirim'}
                       </span>
+
+                      {selectedTags.map((t) => (
+                        <span key={t} className="font-bold px-2 py-0.5 rounded border flex items-center gap-1 bg-blue-50 text-blue-800 border-blue-200">
+                          <Tag size={10} />
+                          <span>#{t}</span>
+                        </span>
+                      ))}
                        
                       {isUrgent && <span className="text-rose-700 font-bold bg-rose-50 px-1.5 py-0.5 rounded border border-rose-200">ACİL</span>}
                       {deadlineDate && <span className="flex items-center space-x-1"><Clock size={12}/><span>{deadlineDate} {deadlineTime}</span></span>}
@@ -1139,7 +1168,6 @@ function CustomerDashboardContent() {
                             </div>
                           )}
 
-                          {/* ⭐ GÜNCELLENEN 2 SATIRLIK TEKLİF LİSTESİ (1. SATIR: İSİM, TUTAR, TARİH, BUTON | 2. SATIR: AKORDİYON) ⭐ */}
                           {(req.provider_name || safeArray(req.queuedProviders).length > 0) && (
                             <div className="mt-3 bg-white border border-neutral-200 rounded-xl shadow-xs overflow-hidden transition-all duration-300">
                               <div className="p-3 bg-neutral-50 border-b border-neutral-100 flex items-center justify-between">
@@ -1169,7 +1197,6 @@ function CustomerDashboardContent() {
 
                                   return (
                                     <div key={qProv.id} className={`transition-colors ${isCurrent && !isSkippedByThis ? 'bg-emerald-50/40' : 'hover:bg-neutral-50/60'}`}>
-                                      {/* 1. SATIR: Sağlayıcı Adı (boşluk bırakarak), Tutar, Tarih, Butonlar */}
                                       <div className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                                         
                                         <div className="flex items-center space-x-3 flex-1 min-w-[200px]">
@@ -1197,7 +1224,6 @@ function CustomerDashboardContent() {
                                           </div>
                                         </div>
 
-                                        {/* Sağ Taraf: Detay ve Seç Butonları */}
                                         <div className="flex items-center gap-2 justify-end shrink-0">
                                           {actionFeedbackMap?.[isCurrent && reqStatus === 'MATCHED' ? acceptKey : selectKey] && (
                                             <div className={`text-[10px] font-bold px-2 py-0.5 rounded border transition-all flex items-center gap-1 ${
@@ -1245,7 +1271,6 @@ function CustomerDashboardContent() {
 
                                       </div>
 
-                                      {/* 2. SATIR: AKORDİYON (Açıklama ve Geçmiş Yorumlar) */}
                                       {isProvExpanded && (
                                         <div className="px-4 pb-3 pt-1 bg-neutral-50/90 border-t border-neutral-100 space-y-2.5 animate-in fade-in duration-200">
                                           {qProv.provider_description && (
@@ -1393,7 +1418,7 @@ function CustomerDashboardContent() {
                                  <span>{safeDateTime(req?.created_at)}</span>
                                  {req?.provider_name && (
                                    <span>
-                                     • Sağlayıcı: <strong className="text-neutral-800 font-semibold">{req.provider_name}</strong>
+                                     - Sağlayıcı: <strong className="text-neutral-800 font-semibold">{req.provider_name}</strong>
                                    </span>
                                  )}
                                  <span className="px-1.5 py-0.2 rounded text-[9px] font-mono font-bold bg-neutral-100 border text-neutral-700">

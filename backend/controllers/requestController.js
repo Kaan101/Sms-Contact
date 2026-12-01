@@ -3,6 +3,8 @@ const { pool } = require('../config/db');
 // --- MASTER TAKSONOMİ VE AKILLI AI ROUTER MOTORU ---
 let MASTER_TAXONOMY = {};
 let isTaxonomyLoaded = false;
+let lastTaxonomyLoadedAt = 0;
+const TAXONOMY_TTL_MS = 15000;
 
 const loadTaxonomyFromDB = async () => {
   try {
@@ -19,6 +21,7 @@ const loadTaxonomyFromDB = async () => {
 
     MASTER_TAXONOMY = newTaxonomy;
     isTaxonomyLoaded = true;
+    lastTaxonomyLoadedAt = Date.now();
     console.log(`✅ Master Taksonomi DB'den yüklendi: ${Object.keys(MASTER_TAXONOMY).length} etiket aktif.`);
   } catch (error) {
     console.error('❌ Taksonomi yüklenirken hata oluştu:', error.message);
@@ -29,17 +32,17 @@ loadTaxonomyFromDB();
 
 // Aşama 1: Akıllı Router & Bağlam (Context) Zenginleştirme
 const performAiAnalysis = (rawText) => {
-  const text = (rawText || "").toLowerCase().trim();
-  
+  const text = (rawText || '').toLowerCase().trim();
+
   // 1. Aciliyet Tespiti
-  const urgentKeywords = ["acil", "hemen", "kritik", "su basması", "kilitli kaldı", "yangın"];
-  const isUrgent = urgentKeywords.some(keyword => text.includes(keyword));
+  const urgentKeywords = ['acil', 'hemen', 'kritik', 'su basması', 'kilitli kaldı', 'yangın'];
+  const isUrgent = urgentKeywords.some((keyword) => text.includes(keyword));
 
   // 2. Kayıt Türü Tespiti (Talep vs Bildirim)
-  const notificationKeywords = ["bilgi", "duyuru", "şikayet", "durum"];
-  const isNotification = notificationKeywords.some(keyword => text.includes(keyword));
-  const requestType = isNotification ? "BILDIRIM" : "TALEP";
-  const intent = isNotification ? "NOTIFICATION_INTENT" : "SERVICE_REQUEST";
+  const notificationKeywords = ['bilgi', 'duyuru', 'şikayet', 'durum'];
+  const isNotification = notificationKeywords.some((keyword) => text.includes(keyword));
+  const requestType = isNotification ? 'BILDIRIM' : 'TALEP';
+  const intent = isNotification ? 'NOTIFICATION_INTENT' : 'SERVICE_REQUEST';
 
   return { isUrgent, requestType, intent };
 };
@@ -47,16 +50,22 @@ const performAiAnalysis = (rawText) => {
 const autoTagRequest = async (rawText) => {
   if (!rawText) return ['GENEL_BILDIRIM'];
 
-  if (!isTaxonomyLoaded || Object.keys(MASTER_TAXONOMY).length === 0) {
+  const isStale = Date.now() - lastTaxonomyLoadedAt > TAXONOMY_TTL_MS;
+  if (!isTaxonomyLoaded || isStale || Object.keys(MASTER_TAXONOMY).length === 0) {
     await loadTaxonomyFromDB();
   }
 
   const tags = new Set();
-  const lowerText = rawText.toLowerCase();
+  const lowerText = rawText.toLocaleLowerCase('tr-TR');
 
   for (const [tag, keywords] of Object.entries(MASTER_TAXONOMY)) {
+    const cleanTagLower = tag.toLocaleLowerCase('tr-TR');
+    if (cleanTagLower && lowerText.includes(cleanTagLower)) {
+      tags.add(tag);
+      continue;
+    }
     for (const keyword of keywords) {
-      if (keyword && lowerText.includes(keyword.toLowerCase().trim())) {
+      if (keyword && lowerText.includes(String(keyword).toLocaleLowerCase('tr-TR').trim())) {
         tags.add(tag);
         break;
       }
@@ -91,9 +100,9 @@ const validateStateTransition = (currentState, targetState) => {
   }
 
   if (!allowedNextStates.includes(target)) {
-    return { 
-      isValid: false, 
-      message: `Durum geçişi reddedildi! "${current}" durumundan "${target}" durumuna geçilemez.` 
+    return {
+      isValid: false,
+      message: `Durum geçişi reddedildi! "${current}" durumundan "${target}" durumuna geçilemez.`
     };
   }
 
@@ -116,11 +125,35 @@ const logSms = async (requestId, type, phone, body) => {
 
 const createRequest = async (req, res) => {
   try {
-    const { rawText, disambiguationChoice, contactValue, preferredChannel, location, isUrgent, deadlineDatetime, requestType } = req.body;
-    
+    const {
+      rawText,
+      disambiguationChoice,
+      contactValue,
+      preferredChannel,
+      location,
+      isUrgent,
+      deadlineDatetime,
+      requestType,
+      tags: incomingRawTags
+    } = req.body;
+
     // 🤖 Otonom AI Router & Bağlam Zenginleştirme
     const aiAnalysis = performAiAnalysis(rawText);
-    const detectedTags = await autoTagRequest(rawText);
+
+    // Müşterinin AI önerilerinden seçtiği etiketler varsa öncelikli olarak onları kullan
+    const selectedTags = Array.isArray(incomingRawTags)
+      ? Array.from(
+          new Set(
+            incomingRawTags
+              .map((t) => String(t || '').replace(/^#/, '').trim())
+              .filter((t) => t && !/^genel[_\s-]*bildirim$/i.test(t))
+          )
+        )
+      : [];
+
+    const detectedTags = selectedTags.length > 0
+      ? selectedTags
+      : await autoTagRequest(rawText);
 
     const finalIsUrgent = isUrgent !== undefined ? isUrgent : aiAnalysis.isUrgent;
     const finalRequestType = requestType || aiAnalysis.requestType;
@@ -135,10 +168,10 @@ const createRequest = async (req, res) => {
     const newRequest = requestRows[0];
     await logSms(newRequest.id, 'USER', contactValue, `Talebiniz alınmış ve servis havuzuna eklenmiştir. Hizmet sağlayıcılar sıraya girdiğinde size bilgi vereceğiz.`);
 
-    res.status(201).json({ 
-      status: 'success', 
+    res.status(201).json({
+      status: 'success',
       request: newRequest,
-      detectedTags: detectedTags 
+      detectedTags
     });
   } catch (error) {
     console.error('createRequest hatası:', error);
@@ -158,16 +191,16 @@ const normalizeTr = (str) => {
 
 const isSmartMatch = (rawText, providerKeywords) => {
   if (!rawText || !providerKeywords) return false;
-  
+
   const textNorm = normalizeTr(rawText);
-  const keywords = Array.isArray(providerKeywords) 
-    ? providerKeywords 
+  const keywords = Array.isArray(providerKeywords)
+    ? providerKeywords
     : String(providerKeywords).replace(/[{}"']/g, '').split(',');
 
-  return keywords.some(kw => {
+  return keywords.some((kw) => {
     const cleanKw = normalizeTr(kw).trim();
     if (cleanKw.length < 2) return false;
-    const root = cleanKw.slice(0, 4); 
+    const root = cleanKw.slice(0, 4);
     return textNorm.includes(root);
   });
 };
@@ -199,15 +232,16 @@ const getOpenPoolRequests = async (req, res) => {
 
     let filteredPool = rows;
     if (providerKeywords && providerKeywords.length > 0) {
-      filteredPool = rows.filter(reqItem => {
-        const textToSearch = `${reqItem.raw_text || ''} ${reqItem.disambiguation_choice || ''}`;
+      filteredPool = rows.filter((reqItem) => {
+        const tagsText = Array.isArray(reqItem.tags) ? reqItem.tags.join(' ') : '';
+        const textToSearch = `${reqItem.raw_text || ''} ${reqItem.disambiguation_choice || ''} ${tagsText}`;
         return isSmartMatch(textToSearch, providerKeywords);
       });
     }
 
-    filteredPool = filteredPool.map(reqItem => ({
+    filteredPool = filteredPool.map((reqItem) => ({
       ...reqItem,
-      contact_value: '*** ** ** (Eşleşince Görünür)' 
+      contact_value: '*** ** ** (Eşleşince Görünür)'
     }));
 
     res.status(200).json({ status: 'success', poolRequests: filteredPool });
@@ -222,18 +256,18 @@ const joinRequestPool = async (req, res) => {
     const { providerId } = req.body;
 
     await pool.query(
-      `INSERT INTO request_interests (request_id, provider_id, status) VALUES ($1, $2, 'WAITING') ON CONFLICT DO NOTHING`, 
+      `INSERT INTO request_interests (request_id, provider_id, status) VALUES ($1, $2, 'WAITING') ON CONFLICT DO NOTHING`,
       [requestId, providerId]
     );
 
     const reqCheck = await pool.query(`SELECT contact_value FROM requests WHERE id = $1`, [requestId]);
     const provCheck = await pool.query(`SELECT name FROM service_providers WHERE id = $1`, [providerId]);
-    
+
     if (reqCheck.rows.length > 0 && provCheck.rows.length > 0) {
       await logSms(
-        requestId, 
-        'USER', 
-        reqCheck.rows[0].contact_value, 
+        requestId,
+        'USER',
+        reqCheck.rows[0].contact_value,
         `Talebinize bir sağlayıcı (${provCheck.rows[0].name}) talip oldu. Lütfen sisteme girip onaylayın (Seçin).`
       );
     }
@@ -264,12 +298,12 @@ const getUserRequests = async (req, res) => {
        ORDER BY r.created_at DESC;`,
       [`%${cleanPhone}%`, cleanPhone]
     );
-    
+
     if (requests.length === 0) {
       return res.status(200).json({ status: 'success', requests: [] });
     }
 
-    const activeRequestIds = requests.filter(r => r.status !== 'CANCELLED').map(r => r.id);
+    const activeRequestIds = requests.filter((r) => r.status !== 'CANCELLED').map((r) => r.id);
 
     if (activeRequestIds.length > 0) {
       const { rows: allQueued } = await pool.query(
@@ -286,7 +320,7 @@ const getUserRequests = async (req, res) => {
         [activeRequestIds]
       );
 
-      const providerIds = [...new Set(allQueued.map(q => q.id))];
+      const providerIds = [...new Set(allQueued.map((q) => q.id))];
 
       let allReviews = [];
       if (providerIds.length > 0) {
@@ -302,19 +336,19 @@ const getUserRequests = async (req, res) => {
       }
 
       const reviewsByProvider = {};
-      allReviews.forEach(rev => {
+      allReviews.forEach((rev) => {
         if (!reviewsByProvider[rev.provider_id]) reviewsByProvider[rev.provider_id] = [];
         reviewsByProvider[rev.provider_id].push(rev);
       });
 
       const queuedByRequest = {};
-      allQueued.forEach(q => {
+      allQueued.forEach((q) => {
         q.reviews = reviewsByProvider[q.id] || [];
         if (!queuedByRequest[q.request_id]) queuedByRequest[q.request_id] = [];
         queuedByRequest[q.request_id].push(q);
       });
 
-      requests.forEach(r => {
+      requests.forEach((r) => {
         if (r.status !== 'CANCELLED') {
           r.queuedProviders = queuedByRequest[r.id] || [];
         } else {
@@ -322,7 +356,7 @@ const getUserRequests = async (req, res) => {
         }
       });
     } else {
-      requests.forEach(r => r.queuedProviders = []);
+      requests.forEach((r) => (r.queuedProviders = []));
     }
 
     res.status(200).json({ status: 'success', requests });
@@ -335,7 +369,7 @@ const getUserRequests = async (req, res) => {
 const passToNextProvider = async (req, res) => {
   try {
     const { requestId } = req.params;
-    
+
     await pool.query(
       `UPDATE request_interests SET status = 'SKIPPED' WHERE request_id = $1 AND provider_id = (SELECT matched_provider_id FROM requests WHERE id = $1)`,
       [requestId]
@@ -366,9 +400,9 @@ const selectCandidateProvider = async (req, res) => {
     const providerId = parseInt(req.body.providerId, 10);
 
     if (isNaN(requestId) || isNaN(providerId)) {
-      return res.status(400).json({ 
-        status: 'error', 
-        message: 'Geçersiz requestId veya providerId' 
+      return res.status(400).json({
+        status: 'error',
+        message: 'Geçersiz requestId veya providerId'
       });
     }
 
@@ -391,9 +425,9 @@ const selectCandidateProvider = async (req, res) => {
     return res.status(200).json({ status: 'success', request: rows[0] });
   } catch (error) {
     console.error('selectCandidateProvider hatası:', error);
-    return res.status(500).json({ 
-      status: 'error', 
-      message: `Seçim kaydedilemedi: ${error.message}` 
+    return res.status(500).json({
+      status: 'error',
+      message: `Seçim kaydedilemedi: ${error.message}`
     });
   }
 };
@@ -435,15 +469,14 @@ const updateRequestStatus = async (req, res) => {
       if (newStatus === 'ACCEPTED') {
         await logSms(updatedReq.id, 'USER', updatedReq.contact_value, `Talebiniz sağlayıcı tarafından kabul edildi. İletişime geçilecektir.`);
       } else if (newStatus === 'PROVIDER_COMPLETED') {
-        await logSnsIfNeeded?.(); // Güvenli kontrol
         await logSms(updatedReq.id, 'USER', updatedReq.contact_value, `Sağlayıcı işlemi tamamladığını bildirdi. Lütfen onaylayıp değerlendirin.`);
       }
     }
-    
+
     res.status(200).json({ status: 'success', request: rows[0] });
-  } catch (error) { 
+  } catch (error) {
     console.error('updateRequestStatus hatası:', error);
-    res.status(500).json({ status: 'error', message: error.message }); 
+    res.status(500).json({ status: 'error', message: error.message });
   }
 };
 
@@ -606,9 +639,9 @@ const upsertProviderRequestDetails = async (req, res) => {
 
 const createDirectReorder = async (req, res) => {
   try {
-    const { 
+    const {
       rawText, contactValue, preferredChannel, location, isUrgent, requestType,
-      targetProviderId, suggestedBudget, suggestedTargetDate, suggestedDescription, oldRequestId 
+      targetProviderId, suggestedBudget, suggestedTargetDate, suggestedDescription, oldRequestId
     } = req.body;
 
     const tProviderId = targetProviderId ? parseInt(targetProviderId, 10) : null;
@@ -618,8 +651,8 @@ const createDirectReorder = async (req, res) => {
 
     let finalRequestType = requestType || 'TALEP';
     let newDeadlineDatetime = null;
-    let budget = suggestedBudget !== undefined && suggestedBudget !== null && suggestedBudget !== '' 
-      ? parseFloat(suggestedBudget) 
+    let budget = suggestedBudget !== undefined && suggestedBudget !== null && suggestedBudget !== ''
+      ? parseFloat(suggestedBudget)
       : null;
     let targetDate = suggestedTargetDate ? new Date(suggestedTargetDate) : null;
     let description = suggestedDescription || 'Tekrarlanan Sipariş';
@@ -682,12 +715,12 @@ const createDirectReorder = async (req, res) => {
       RETURNING *;
     `;
     const { rows: newReqRows } = await pool.query(insertReqQuery, [
-      rawText || '', 
-      contactValue || '', 
-      preferredChannel || 'PHONE', 
-      location || '', 
-      isUrgent || false, 
-      finalRequestType, 
+      rawText || '',
+      contactValue || '',
+      preferredChannel || 'PHONE',
+      location || '',
+      isUrgent || false,
+      finalRequestType,
       tProviderId,
       newDeadlineDatetime,
       detectedTags
@@ -718,12 +751,12 @@ const addTagToRequest = async (req, res) => {
   const { requestId } = req.params;
   const { tag } = req.body;
   try {
-    const result = await pool.query(`
-      UPDATE requests 
-      SET tags = ARRAY(
-        SELECT DISTINCT UNNEST(array_append(COALESCE(tags, '{}'), $1))
-      )
-      WHERE id = $2 RETURNING *`, 
+    const result = await pool.query(
+      `UPDATE requests 
+       SET tags = ARRAY(
+         SELECT DISTINCT UNNEST(array_append(COALESCE(tags, '{}'), $1))
+       )
+       WHERE id = $2 RETURNING *`,
       [tag, requestId]
     );
     res.json({ message: 'Tag eklendi', request: result.rows[0] });
@@ -735,10 +768,10 @@ const addTagToRequest = async (req, res) => {
 const removeTagFromRequest = async (req, res) => {
   const { requestId, tagName } = req.params;
   try {
-    const result = await pool.query(`
-      UPDATE requests 
-      SET tags = array_remove(COALESCE(tags, '{}'), $1) 
-      WHERE id = $2 RETURNING *`, 
+    const result = await pool.query(
+      `UPDATE requests 
+       SET tags = array_remove(COALESCE(tags, '{}'), $1) 
+       WHERE id = $2 RETURNING *`,
       [tagName, requestId]
     );
     res.json({ message: 'Tag çıkarıldı', request: result.rows[0] });
@@ -749,9 +782,10 @@ const removeTagFromRequest = async (req, res) => {
 
 // --- DIŞA AKTARIM (EXPORT) ---
 module.exports = {
+  loadTaxonomyFromDB,
   createRequest,
-  getOpenPoolRequests, 
-  joinRequestPool,     
+  getOpenPoolRequests,
+  joinRequestPool,
   getUserRequests,
   getProviderAssignedRequests,
   passToNextProvider,
