@@ -15,11 +15,25 @@ const {
 // WOZ: En yakın 4 (tel/e-posta) + cep telefonu (05xx) doğrulanmış sağlayıcı araması
 router.post('/search', async (req, res) => {
   try {
-    const { keywords = '', location = '', tags = [], apiKey: bodyKey = '' } = req.body || {};
+    const {
+      requestId = null,
+      keywords = '',
+      location = '',
+      tags = [],
+      forceRefresh = false,
+      apiKey: bodyKey = ''
+    } = req.body || {};
     const headerKey = req.headers['x-ai-api-key'] || '';
     const apiKey = String(headerKey || bodyKey || '').trim();
 
-    const data = await searchProvidersByRequest({ keywords, location, tags, apiKey });
+    const data = await searchProvidersByRequest({
+      requestId,
+      keywords,
+      location,
+      tags,
+      forceRefresh: Boolean(forceRefresh),
+      apiKey
+    });
     return res.status(200).json(data);
   } catch (error) {
     console.error('[AGENT SEARCH ERROR]:', error.message);

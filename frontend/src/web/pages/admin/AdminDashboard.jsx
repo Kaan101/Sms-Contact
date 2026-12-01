@@ -16,7 +16,7 @@ import { safeArray, safeString, safeLower, getKeywordMetrics, extractAddress, cl
 import ProviderDashboardAkanTalep from './ProviderDashboard_AkanTalep';
 import TrackerDashboardAkanTalep from './TrackerDashboard_AkanTalep';
 
-const APP_VERSION = 'v1.4.5';
+const APP_VERSION = 'v1.4.6';
 const AI_KEY_STORAGE = 'mobool_ai_api_key';
 const MAX_KEYWORD_CHARS = 1000;
 const MAX_KEYWORD_COUNT = 50;
@@ -35,8 +35,8 @@ function detectAiProvider(rawKey) {
   if (!key) {
     return {
       id: 'mock',
-      label: 'Test / Mock Modu',
-      model: 'mock-v1',
+      label: 'API Anahtarı Yok',
+      model: '-',
       badgeClass: 'bg-neutral-100 text-neutral-600 border-neutral-200',
       valid: true
     };
@@ -54,7 +54,7 @@ function detectAiProvider(rawKey) {
     return {
       id: 'anthropic',
       label: 'Anthropic Claude',
-      model: 'claude-sonnet-4-5',
+      model: 'claude-sonnet-5-5',
       badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
       valid: true
     };
@@ -68,7 +68,7 @@ function detectAiProvider(rawKey) {
       valid: true
     };
   }
- if (key.startsWith('sk-')) {
+  if (key.startsWith('sk-')) {
     return {
       id: 'openai',
       label: 'OpenAI (Hızlı Web Arama)',
@@ -232,10 +232,11 @@ const MatchedRequestRow = React.memo(({ req, onDelete, localSettings }) => {
   );
 });
 
-// 4'LÜ AJAN ARAMA + TELEFON/E-POSTA/WEB GÖSTERİMİ + SİMÜLASYON SMS/E-POSTA & DOĞRUDAN SAĞLAYICI KAYDI
+// HIZLI İLK 5 MUHATAP ARAMASI + OTOMATİK KURUMSAL/SEKTÖREL ETİKETLEME + CEP/SABİT/HAT/E-POSTA
 function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewProvider }) {
   const { API_BASE } = useAuth();
   const [results, setResults] = useState([]);
+  const [analysis, setAnalysis] = useState(null);
   const [meta, setMeta] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -249,16 +250,17 @@ function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewPr
 
   const buildDefaultMessage = (item) => {
     const loc = extractAddress(req.location) || item.location || 'bölgeniz';
-    return `Merhaba ${item.name}, Mobool üzerinden ${loc} bölgesinde "${req.raw_text}" konulu yeni bir müşteri talebi (#REQ-${req.id}) bulunmaktadır. Uygunluğunuzu paylaşabilir misiniz?`;
+    return `Merhaba ${item.name}, Mobool üzerinden ${loc} bölgesinde "${req.raw_text}" konulu yeni bir talep/bildirim (#REQ-${req.id}) bulunmaktadır. Dönüşünüzü rica ederiz.`;
   };
 
-  const handleAgentSearch = async () => {
+  const handleAgentSearch = async (forceRefresh = false) => {
     setLoading(true);
     setError(null);
     setIsOpen(true);
     setEditingIdx(null);
     setSentStatusByIdx({});
     setCardErrorByIdx({});
+    if (!forceRefresh) setAnalysis(null);
 
     try {
       const cleanLocation = extractAddress(req.location) || safeString(req.location);
@@ -267,9 +269,11 @@ function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewPr
         : safeArray(req.tags || req.ai_tags);
 
       const payload = {
+        requestId: req.id,
         keywords: req.raw_text || req.keywords || '',
         location: cleanLocation,
-        tags: tagsToSend
+        tags: tagsToSend,
+        forceRefresh
       };
 
       const headers = {};
@@ -279,12 +283,15 @@ function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewPr
 
       const res = await axios.post(`${API_BASE}/agent/search`, payload, { headers });
       const data = res.data || {};
-      const list = Array.isArray(data.results) ? data.results.slice(0, 4) : [];
+      const list = Array.isArray(data.results) ? data.results.slice(0, 5) : [];
       setResults(list);
+      setAnalysis(data.analysis || null);
 
       const nextDrafts = {};
       list.forEach((item, idx) => {
         nextDrafts[idx] = {
+          mobile: item.mobile || '',
+          landline: item.landline || '',
           phone: item.phone || '',
           email: item.email || '',
           message: buildDefaultMessage(item)
@@ -293,10 +300,16 @@ function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewPr
       setDrafts(nextDrafts);
 
       setMeta({
-        mode: data.mode || 'mock',
-        providerLabel: data.providerLabel || 'Test / Mock Modu',
-        model: data.model || 'mock-v1'
+        mode: data.mode || 'live',
+        providerLabel: data.providerLabel || 'AI',
+        model: data.model || '',
+        durationMs: data.durationMs || null,
+        cached: Boolean(data.cached)
       });
+
+      if (Array.isArray(data.autoTags) && data.autoTags.length > 0 && typeof onOutreachSuccess === 'function') {
+        onOutreachSuccess();
+      }
     } catch (err) {
       const msg = err.response?.data?.error || err.message || 'Ajan araması başarısız oldu.';
       setError(msg);
@@ -322,6 +335,8 @@ function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewPr
       const res = await axios.post(`${API_BASE}/agent/outreach`, {
         candidate: {
           ...item,
+          mobile: draft.mobile ?? item.mobile,
+          landline: draft.landline ?? item.landline,
           phone: draft.phone ?? item.phone,
           email: draft.email ?? item.email
         },
@@ -364,15 +379,28 @@ function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewPr
   return (
     <div className="pt-2.5 border-t border-neutral-200/80 w-full">
       <div className="flex items-center justify-between gap-2">
-        <button
-          type="button"
-          onClick={handleAgentSearch}
-          disabled={loading}
-          className="px-3 py-1.5 bg-blue-900 hover:bg-blue-800 disabled:opacity-60 text-white rounded-lg text-[11px] font-semibold transition flex items-center gap-1.5 cursor-pointer shadow-xs"
-        >
-          {loading && <Loader2 size={12} className="animate-spin" />}
-          <span>{loading ? 'Ajan Arıyor...' : 'Ajan ile 4 Aday Bul'}</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => handleAgentSearch(false)}
+            disabled={loading}
+            className="px-3 py-1.5 bg-blue-900 hover:bg-blue-800 disabled:opacity-60 text-white rounded-lg text-[11px] font-semibold transition flex items-center gap-1.5 cursor-pointer shadow-xs"
+          >
+            {loading && <Loader2 size={12} className="animate-spin" />}
+            <span>{loading ? 'Ajan Arıyor...' : 'Ajan ile İlk 5 Muhatabı Bul'}</span>
+          </button>
+
+          {isOpen && !loading && (
+            <button
+              type="button"
+              onClick={() => handleAgentSearch(true)}
+              className="px-2 py-1.5 bg-neutral-100 hover:bg-neutral-200 text-neutral-700 rounded-lg text-[10px] font-semibold transition cursor-pointer"
+              title="Önbelleği atlayıp webden yeniden ara"
+            >
+              Yenile
+            </button>
+          )}
+        </div>
 
         {isOpen && (
           <button
@@ -386,13 +414,59 @@ function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewPr
       </div>
 
       {isOpen && (
-        <div className="mt-2.5 bg-white border border-neutral-200 rounded-xl p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-2 text-[10px] font-mono text-neutral-500">
-            <strong className="text-neutral-800">Ajan Önerileri (Tıkla → SMS / E-posta Gönder &amp; Sisteme Kaydet)</strong>
-            <span className={`px-1.5 py-0.5 rounded font-bold border ${meta?.mode === 'live' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-blue-50 text-blue-700 border-blue-200'}`}>
-              {meta ? `${meta.providerLabel} • ${meta.model}` : 'Aranıyor...'}
+        <div className="mt-2.5 bg-white border border-neutral-200 rounded-xl p-3 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-neutral-500">
+            <strong className="text-neutral-800">En Uygun İlk {results.length || 5} Seçenek</strong>
+            <span className="px-1.5 py-0.5 rounded font-bold border bg-emerald-50 text-emerald-700 border-emerald-200">
+              {meta
+                ? `${meta.providerLabel} • ${meta.model}${meta.cached ? ' • Önbellek' : (meta.durationMs ? ` • ${(meta.durationMs / 1000).toFixed(1)}sn` : '')}`
+                : 'Aranıyor...'}
             </span>
           </div>
+
+          {analysis && (analysis.mainCategory || analysis.suggestedTag || analysis.isEmergency || (analysis.autoTags && analysis.autoTags.length > 0)) && (
+            <div className={`rounded-lg p-2.5 border text-[11px] flex flex-wrap items-center gap-2 ${
+              analysis.isEmergency ? 'bg-rose-50 border-rose-200 text-rose-900' : 'bg-blue-50/50 border-blue-200 text-blue-950'
+            }`}>
+              {analysis.isEmergency && (
+                <span className="px-2 py-0.5 bg-rose-600 text-white rounded font-bold text-[10px]">
+                  ACİL TEHLİKE
+                </span>
+              )}
+              {analysis.mainCategory && (
+                <span className="font-semibold">
+                  Kategori: <strong>{analysis.mainCategory}</strong>
+                  {analysis.subCategory ? ` / ${analysis.subCategory}` : ''}
+                </span>
+              )}
+              {Array.isArray(analysis.autoTags) && analysis.autoTags.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-1">
+                  {analysis.autoTags.map((tagItem) => (
+                    <span
+                      key={tagItem}
+                      className="px-1.5 py-0.5 bg-white border border-blue-200 rounded font-mono text-[10px] font-bold text-blue-900"
+                    >
+                      #{tagItem}
+                    </span>
+                  ))}
+                  <span className="text-[10px] text-emerald-700 font-semibold ml-1">
+                    (Talebe otomatik atandı)
+                  </span>
+                </div>
+              ) : (
+                analysis.suggestedTag && (
+                  <span className="px-1.5 py-0.5 bg-white border border-blue-200 rounded font-mono text-[10px] font-bold text-blue-900">
+                    #{analysis.suggestedTag}
+                  </span>
+                )
+              )}
+              {analysis.isEmergency && analysis.emergencyNote && (
+                <span className="text-[10px] font-medium text-rose-800 w-full">
+                  {analysis.emergencyNote}
+                </span>
+              )}
+            </div>
+          )}
 
           {error && (
             <div className="text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2 text-[11px]">
@@ -403,11 +477,18 @@ function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewPr
           {!loading && !error && results.length > 0 && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
               {results.map((item, idx) => {
-                const draft = drafts[idx] || { phone: item.phone, email: item.email, message: buildDefaultMessage(item) };
+                const draft = drafts[idx] || {
+                  mobile: item.mobile || '',
+                  landline: item.landline || '',
+                  phone: item.phone || '',
+                  email: item.email || '',
+                  message: buildDefaultMessage(item)
+                };
                 const sentInfo = sentStatusByIdx[idx];
                 const cardErr = cardErrorByIdx[idx];
                 const isEditing = editingIdx === idx;
                 const isBusy = sendingKey && sendingKey.startsWith(`${idx}-`);
+                const isPublic = item.entityType === 'KAMU';
 
                 return (
                   <div
@@ -419,25 +500,34 @@ function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewPr
                     <div className="space-y-1">
                       <div className="flex items-start justify-between gap-2 font-bold">
                         <span className="text-neutral-950">{idx + 1}. {item.name}</span>
-                        <span className="text-[9px] font-mono px-1.5 py-0.5 bg-white border border-neutral-200 rounded text-neutral-500 shrink-0">
-                          {item.source || 'AI'}
+                        <span className={`text-[9px] font-mono px-1.5 py-0.5 border rounded shrink-0 ${
+                          isPublic
+                            ? 'bg-blue-900 text-white border-blue-900'
+                            : 'bg-white text-neutral-600 border-neutral-200'
+                        }`}>
+                          {isPublic ? 'KAMU / KURUM' : 'ÖZEL SEKTÖR'}
                         </span>
                       </div>
 
-                     <div className="flex flex-col gap-0.5 text-[11px] font-mono pt-0.5">
-                        {draft.phone && (
-                          <span className="text-blue-900 font-semibold">
-                            📱 {draft.phone}
+                      <div className="flex flex-col gap-0.5 text-[11px] font-mono pt-0.5">
+                        {draft.mobile && (
+                          <span className="text-emerald-900 font-semibold">
+                            📱 Cep: {draft.mobile}
                           </span>
                         )}
-                        {item.landline && (
-                          <span className="text-neutral-700">
-                            ☎️ {item.landline}
+                        {draft.landline && (
+                          <span className="text-blue-900 font-semibold">
+                            ☎️ Sabit: {draft.landline}
+                          </span>
+                        )}
+                        {draft.phone && (
+                          <span className="text-neutral-800 font-semibold">
+                            📞 Hat: {draft.phone}
                           </span>
                         )}
                         {draft.email && (
                           <span className="text-neutral-700 truncate">
-                            ✉️ {draft.email}
+                            ✉️ E-posta: {draft.email}
                           </span>
                         )}
                         {item.website && (
@@ -461,15 +551,28 @@ function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewPr
                       </div>
                     </div>
 
-                    {/* İletişim Bilgisi & Mesaj Düzenleme Alanı */}
                     {isEditing && (
                       <div className="bg-white border border-neutral-200 rounded-lg p-2 space-y-1.5">
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                           <input
                             type="text"
+                            value={draft.mobile}
+                            onChange={(e) => setDrafts((prev) => ({ ...prev, [idx]: { ...draft, mobile: e.target.value } }))}
+                            placeholder="Cep Tel (05xx ...)"
+                            className="px-2 py-1 text-[11px] font-mono border border-neutral-200 rounded outline-none focus:border-blue-900"
+                          />
+                          <input
+                            type="text"
+                            value={draft.landline}
+                            onChange={(e) => setDrafts((prev) => ({ ...prev, [idx]: { ...draft, landline: e.target.value } }))}
+                            placeholder="Sabit Tel (02xx / 444 ...)"
+                            className="px-2 py-1 text-[11px] font-mono border border-neutral-200 rounded outline-none focus:border-blue-900"
+                          />
+                          <input
+                            type="text"
                             value={draft.phone}
                             onChange={(e) => setDrafts((prev) => ({ ...prev, [idx]: { ...draft, phone: e.target.value } }))}
-                            placeholder="Telefon (05xx ...)"
+                            placeholder="Kısa Hat / Diğer Tel (153 ...)"
                             className="px-2 py-1 text-[11px] font-mono border border-neutral-200 rounded outline-none focus:border-blue-900"
                           />
                           <input
@@ -489,7 +592,6 @@ function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewPr
                       </div>
                     )}
 
-                    {/* Gönderim Başarı / Uyarı / Hata Bildirimleri */}
                     {sentInfo && (
                       <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg px-2.5 py-1.5 text-[10px] space-y-1">
                         <div className="flex items-center justify-between gap-2">
@@ -497,9 +599,9 @@ function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewPr
                             <Check size={11} />
                             <span>
                               {sentInfo.providerStatus === 'CREATED'
-                                ? `Sağlayıcılar tablosuna kaydedildi (#${sentInfo.providerId})`
-                                : `Mevcut sağlayıcı güncellendi (#${sentInfo.providerId})`}
-                              {sentInfo.sentChannels.length > 0 ? ` • ${sentInfo.sentChannels.join(' + ')} gönderildi` : ''}
+                                ? `Sisteme kaydedildi (#${sentInfo.providerId})`
+                                : `Mevcut kayıt güncellendi (#${sentInfo.providerId})`}
+                              {sentInfo.sentChannels.length > 0 ? ` • ${sentInfo.sentChannels.join(' + ')}` : ''}
                             </span>
                           </div>
                           {sentInfo.provider && typeof onViewProvider === 'function' && (
@@ -508,7 +610,7 @@ function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewPr
                               onClick={() => onViewProvider(sentInfo.provider)}
                               className="px-2 py-0.5 bg-white hover:bg-emerald-100 text-emerald-900 border border-emerald-300 rounded font-bold shrink-0 cursor-pointer"
                             >
-                              Sağlayıcılar'da Gör
+                              Gör
                             </button>
                           )}
                         </div>
@@ -524,7 +626,6 @@ function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewPr
                       </div>
                     )}
 
-                    {/* Tıklanabilir Aksiyon Butonları */}
                     <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-neutral-200/80">
                       <button
                         type="button"
@@ -533,7 +634,7 @@ function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewPr
                         className="px-2.5 py-1 bg-blue-900 hover:bg-blue-800 disabled:opacity-50 text-white rounded-md text-[10px] font-bold transition flex items-center gap-1 cursor-pointer"
                       >
                         {sendingKey === `${idx}-SMS_EMAIL` ? <Loader2 size={10} className="animate-spin" /> : <MessageSquare size={10} />}
-                        <span>SMS + E-posta &amp; Kaydet</span>
+                        <span>Gönder &amp; Kaydet</span>
                       </button>
 
                       <button
@@ -1040,7 +1141,7 @@ export default function AdminDashboard() {
     } catch {}
     autoTagCache.clear();
     setAiApiKey(trimmed);
-    alert(trimmed ? `API anahtarı kaydedildi. Algılanan motor: ${check.label} (${check.model})` : 'API anahtarı temizlendi. Ajan Mock moda döndü.');
+    alert(trimmed ? `API anahtarı kaydedildi. Algılanan motor: ${check.label} (${check.model})` : 'API anahtarı temizlendi.');
   };
 
   const handleClearAiKey = () => {
@@ -1112,8 +1213,8 @@ export default function AdminDashboard() {
   };
 
   const handleAgentOutreachSuccess = useCallback(async () => {
-    await Promise.all([mutateProviders(), mutateSms()]);
-  }, [mutateProviders, mutateSms]);
+    await Promise.all([mutatePending(), mutateProviders(), mutateSms(), mutateTags()]);
+  }, [mutatePending, mutateProviders, mutateSms, mutateTags]);
 
   const handleViewSavedProvider = useCallback((provider) => {
     setSearchProviderText(provider?.phone || provider?.name || '');
@@ -1661,7 +1762,7 @@ export default function AdminDashboard() {
                       <td className="px-4 py-3">
                         <div className="font-bold text-neutral-900">{prov.name}</div>
                         <div className="text-[9px] text-neutral-400 font-mono mt-0.5">
-                          ID: {prov.id} {prov.source === 'AI_AGENT' && <span className="ml-1 px-1 py-0.2 bg-blue-50 text-blue-700 border border-blue-200 rounded">AI</span>}
+                          ID: {prov.id} {(prov.source === 'AI_AGENT' || prov.source === 'PUBLIC_INSTITUTION') && <span className="ml-1 px-1 py-0.2 bg-blue-50 text-blue-700 border border-blue-200 rounded">AI</span>}
                         </div>
                       </td>
                       <td className="px-4 py-3 font-mono text-neutral-600">
@@ -1988,7 +2089,7 @@ export default function AdminDashboard() {
             </div>
 
             <p className="text-xs text-neutral-600">
-              API anahtarını yapıştırın; sistem önekine bakarak sağlayıcıyı ve modeli kendisi seçer. Anahtar yalnızca bu tarayıcıda saklanır, veritabanına yazılmaz. Boş bırakıldığında ajan Mock modunda çalışır.
+              API anahtarını yapıştırın; sistem önekine bakarak sağlayıcıyı ve modeli kendisi seçer. Anahtar yalnızca bu tarayıcıda saklanır, veritabanına yazılmaz.
             </p>
 
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
@@ -2024,13 +2125,13 @@ export default function AdminDashboard() {
                   onClick={handleClearAiKey}
                   className="px-3.5 py-2.5 bg-white border border-rose-200 text-rose-600 hover:bg-rose-50 rounded-xl text-xs font-semibold transition cursor-pointer shrink-0"
                 >
-                  Temizle (Mock)
+                  Temizle
                 </button>
               )}
             </div>
 
             <div className="text-[11px] text-neutral-500 font-mono bg-neutral-50 border border-neutral-200/80 rounded-lg px-3 py-2">
-              Desteklenen önekler: <strong>AIza</strong> → Gemini 2.5 Flash (Web Arama) | <strong>sk-</strong> → OpenAI GPT-5 Mini (Web Arama) | <strong>sk-ant-</strong> → Claude Sonnet 4.5 | <strong>sk-or-</strong> → OpenRouter | <strong>gsk_</strong> → Groq
+              Desteklenen önekler: <strong>AIza</strong> → Gemini 2.5 Flash (Web Arama) | <strong>sk-</strong> → OpenAI GPT-4.1 Mini (Hızlı Web Arama) | <strong>sk-ant-</strong> → Claude Sonnet 5.5 | <strong>sk-or-</strong> → OpenRouter | <strong>gsk_</strong> → Groq
             </div>
           </div>
 

@@ -206,13 +206,13 @@ function buildDirectTop5Prompt({ keywords, location, cleanTags }) {
 
 function buildCompactFormatterPrompt(rawText, location) {
   return [
-    'Metinden en uygun İLK 5 kurum/işletmeyi ve analizi SADECE JSON döndür.',
-    'Şema: {"analysis":{"scope":"KAMU|OZEL_SEKTOR|KARMA","mainCategory":"","subCategory":"","suggestedTag":"","isEmergency":false,"emergencyNote":""},"results":[{"name":"","entityType":"KAMU|OZEL","mobile":"","landline":"","phone":"","email":"","website":"","location":"","matchedTag":"","reason":""}]}',
+    'Metinden en uygun İLK 5 kurum/işletmeyi ve BÜYÜK HARF etiketli analizi SADECE JSON döndür.',
+    'Şema: {"analysis":{"scope":"KAMU|OZEL_SEKTOR|KARMA","mainCategory":"","subCategory":"","suggestedTag":"","autoTags":["ETİKET1"],"isEmergency":false,"emergencyNote":""},"results":[{"name":"","entityType":"KAMU|OZEL","mobile":"","landline":"","phone":"","email":"","website":"","location":"","matchedTag":"","reason":""}]}',
     `Lokasyon: ${location || 'Türkiye'}`,
     '',
     String(rawText || '').slice(0, 4500)
   ].join('\n');
-}
+} 
 
 async function fetchOpenAIWithRetry(url, apiKey, payload, maxRetries = 1) {
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -374,7 +374,96 @@ if (provider === 'openai') {
   return parseJsonSafely(jsonText);
 }
 
-async function searchProvidersByRequest({ keywords = '', location = '', tags = [], apiKey = '', forceRefresh = false }) {
+function toTrUpperTag(raw) {
+  return String(raw || '')
+    .replace(/^#/, '')
+    .trim()
+    .toLocaleUpperCase('tr-TR');
+}
+
+function deriveDomainAutoTags({ rawAutoTags = [], suggestedTag = '', results = [], keywords = '' }) {
+  const tagSet = new Set();
+
+  for (const t of Array.isArray(rawAutoTags) ? rawAutoTags : []) {
+    const clean = toTrUpperTag(t);
+    if (clean && !/^GENEL[_\s-]*BİLDİRİM$/i.test(clean)) tagSet.add(clean);
+  }
+  if (suggestedTag) {
+    const clean = toTrUpperTag(suggestedTag);
+    if (clean && !/^GENEL[_\s-]*BİLDİRİM$/i.test(clean)) tagSet.add(clean);
+  }
+
+  // Sonuç isimleri ve talep metninden kurumsal/sektörel ana etiketleri güvenceye al
+  const combinedCorpus = trLower(
+    [keywords, ...results.map((r) => `${r.name || ''} ${r.matchedTag || ''} ${r.reason || ''}`)].join(' ')
+  );
+
+  if (/\b(belediye|belediyesi|ibb|beyaz masa|fen işleri|park ve bahçeler)\b/i.test(combinedCorpus)) {
+    tagSet.add('BELEDİYE');
+  }
+  if (/\b(zabıta|pazar yeri|semt pazarı|meyve|sebze|seyyar|işgaliye)\b/i.test(combinedCorpus)) {
+    tagSet.add('BELEDİYE');
+    tagSet.add('ZABITA');
+  }
+  if (/\b(emlak|gayrimenkul|kiralık|satılık daire|konut kiralama)\b/i.test(combinedCorpus)) {
+    tagSet.add('EMLAK');
+  }
+  if (/\b(emniyet|polis|karakol|asayiş|güvenlik|hırsızlık|kavga|şüpheli)\b/i.test(combinedCorpus)) {
+    tagSet.add('EMNİYET');
+    tagSet.add('ASAYİŞ');
+  }
+  if (/\b(valilik|kaymakamlık)\b/i.test(combinedCorpus)) {
+    tagSet.add('VALİLİK');
+  }
+  if (/\b(karayolları|otoyol)\b/i.test(combinedCorpus)) {
+    tagSet.add('KARAYOLLARI');
+  }
+
+  return Array.from(tagSet).slice(0, 4);
+}
+
+async function autoAssignTagsToRequest({ requestId, tags = [], keywords = '' }) {
+  const reqId = Number(requestId);
+  const cleanTags = Array.from(new Set(tags.map(toTrUpperTag).filter(Boolean)));
+  if (cleanTags.length === 0) return [];
+
+  // 1) Yeni etiketleri lookup_tags taksonomisine de kaydet (yoksa ekler, varsa anahtar kelimeyi birleştirir)
+  const kwTokens = cleanStringArray(
+    String(keywords || '')
+      .split(/[^a-zçğıöşüA-ZÇĞIÖŞÜ0-9]+/)
+      .filter((w) => w.length >= 3)
+  ).slice(0, 6);
+
+  for (const tag of cleanTags) {
+    try {
+      await confirmAndSaveTag({ tag_name: tag, keywords: [trLower(tag), ...kwTokens] });
+    } catch (err) {
+      console.warn(`[AUTO TAG LOOKUP] #${tag} kayıt uyarısı:`, err.message);
+    }
+  }
+
+  // 2) Talebin (requests.tags) üzerine otomatik ekle
+  if (reqId) {
+    try {
+      const upd = await pool.query(
+        `UPDATE requests
+         SET tags = ARRAY(
+           SELECT DISTINCT UNNEST(COALESCE(tags, '{}'::text[]) || $1::text[])
+         )
+         WHERE id = $2
+         RETURNING tags`,
+        [cleanTags, reqId]
+      );
+      return Array.isArray(upd.rows[0]?.tags) ? upd.rows[0].tags : cleanTags;
+    } catch (err) {
+      console.warn(`[AUTO TAG REQUEST] #REQ-${reqId} etiket güncelleme uyarısı:`, err.message);
+    }
+  }
+
+  return cleanTags;
+}
+
+async function searchProvidersByRequest({ requestId = null, keywords = '', location = '', tags = [], apiKey = '', forceRefresh = false }) {
   const startedAt = Date.now();
   const cleanTags = normalizeTags(tags);
   const resolvedKey = resolveAdminApiKey(apiKey);
@@ -388,9 +477,13 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
   if (!forceRefresh && searchResultCache.has(cacheKey)) {
     const cached = searchResultCache.get(cacheKey);
     if (Date.now() - cached.savedAt < SEARCH_CACHE_TTL_MS) {
+      const autoTags = cached.payload.autoTags || [];
+      const updatedRequestTags = requestId
+        ? await autoAssignTagsToRequest({ requestId, tags: autoTags, keywords })
+        : autoTags;
       const durationMs = Math.max(1, Date.now() - startedAt);
       console.log(`[AGENT SEARCH CACHE HIT] ${cached.payload.count} sonuç (${durationMs}ms)`);
-      return { ...cached.payload, durationMs, cached: true };
+      return { ...cached.payload, durationMs, cached: true, updatedRequestTags };
     }
     searchResultCache.delete(cacheKey);
   }
@@ -407,41 +500,60 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
   });
 
   const rawAnalysis = parsed?.analysis || {};
-  const analysis = {
-    scope: String(rawAnalysis.scope || 'OZEL_SEKTOR').toUpperCase(),
-    mainCategory: String(rawAnalysis.mainCategory || '').trim(),
-    subCategory: String(rawAnalysis.subCategory || '').trim(),
-    suggestedTag: String(rawAnalysis.suggestedTag || cleanTags[0] || '').replace(/^#/, '').trim(),
-    isEmergency: Boolean(rawAnalysis.isEmergency),
-    emergencyNote: String(rawAnalysis.emergencyNote || '').trim()
-  };
-
   const rawList = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.results) ? parsed.results : []);
-  const fallbackTag = analysis.suggestedTag || cleanTags[0] || 'Genel';
 
-  const results = rawList.slice(0, 5).map((item, idx) => {
+  const provisionalResults = rawList.slice(0, 5).map((item, idx) => {
     const contacts = normalizeContactFields(item);
     return {
       name: String(item?.name || `Öneri ${idx + 1}`).trim(),
-      entityType: String(item?.entityType || (analysis.scope === 'KAMU' ? 'KAMU' : 'OZEL')).toUpperCase(),
+      entityType: String(item?.entityType || (String(rawAnalysis.scope || '').toUpperCase() === 'KAMU' ? 'KAMU' : 'OZEL')).toUpperCase(),
       mobile: contacts.mobile,
       landline: contacts.landline,
       phone: contacts.phone,
       email: contacts.email,
       website: contacts.website,
       location: String(item?.location || location || 'Belirtilen Bölge').trim(),
-      matchedTag: String(item?.matchedTag || fallbackTag).replace(/^#/, '').trim(),
-      source: String(item?.source || 'Web Arama').trim(),
+      matchedTag: toTrUpperTag(item?.matchedTag || rawAnalysis.suggestedTag || cleanTags[0] || 'GENEL'),
       reason: String(item?.reason || 'Talep ile doğrudan ilgili muhatap').trim()
     };
   });
 
-  if (results.length === 0) {
+  if (provisionalResults.length === 0) {
     throw new Error('AI bu talep için uygun bir muhatap döndürmedi. Lütfen talep metnini kontrol edip tekrar deneyin.');
   }
 
+  const autoTags = deriveDomainAutoTags({
+    rawAutoTags: rawAnalysis.autoTags,
+    suggestedTag: rawAnalysis.suggestedTag,
+    results: provisionalResults,
+    keywords
+  });
+
+  const primaryAutoTag = autoTags[0] || toTrUpperTag(rawAnalysis.suggestedTag || cleanTags[0] || 'GENEL');
+  const results = provisionalResults.map((r) => ({
+    ...r,
+    matchedTag: r.matchedTag && r.matchedTag !== 'GENEL' ? r.matchedTag : primaryAutoTag
+  }));
+
+  const analysis = {
+    scope: String(rawAnalysis.scope || 'OZEL_SEKTOR').toUpperCase(),
+    mainCategory: String(rawAnalysis.mainCategory || '').trim(),
+    subCategory: String(rawAnalysis.subCategory || '').trim(),
+    suggestedTag: primaryAutoTag,
+    autoTags,
+    isEmergency: Boolean(rawAnalysis.isEmergency),
+    emergencyNote: String(rawAnalysis.emergencyNote || '').trim()
+  };
+
+  // Bulunan muhataplara göre etiketleri talebe ve lookup_tags tablosuna otomatik ata
+  const updatedRequestTags = await autoAssignTagsToRequest({
+    requestId,
+    tags: autoTags,
+    keywords
+  });
+
   const durationMs = Date.now() - startedAt;
-  console.log(`[AGENT SEARCH DONE] ${results.length} sonuç (${analysis.mainCategory || '-'}) ${durationMs}ms`);
+  console.log(`[AGENT SEARCH DONE] ${results.length} sonuç | autoTags=[${autoTags.join(',')}] (${durationMs}ms)`);
 
   const responsePayload = {
     mode: 'live',
@@ -451,6 +563,8 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
     durationMs,
     cached: false,
     analysis,
+    autoTags,
+    updatedRequestTags,
     count: results.length,
     results
   };
