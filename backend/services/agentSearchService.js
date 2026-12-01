@@ -341,15 +341,34 @@ async function runFastProviderSearch({ provider, apiKey, model, prompt, location
     }
   }
 
-  if (provider === 'openai') {
+if (provider === 'openai') {
     const data = await fetchOpenAIWithRetry('https://api.openai.com/v1/responses', apiKey, {
       model,
       temperature: 0.1,
       tools: [{ type: 'web_search', search_context_size: 'low' }],
-      text: { format: { type: 'json_object' } },
       max_output_tokens: 900,
       input: prompt
     });
+
+    let rawText = data.output_text || '';
+    if (!rawText) {
+      const chunks = [];
+      for (const item of data.output || []) {
+        for (const part of item.content || []) {
+          if (part.text) chunks.push(part.text);
+        }
+      }
+      rawText = chunks.join('\n').trim();
+    }
+    if (!rawText) throw new Error('OpenAI yanıt döndürmedi.');
+
+    try {
+      return parseJsonSafely(rawText);
+    } catch {
+      const jsonText = await callProviderJson({ provider, apiKey, model, prompt: buildCompactFormatterPrompt(rawText, location) });
+      return parseJsonSafely(jsonText);
+    }
+  }
 
     let rawText = data.output_text || '';
     if (!rawText) {
