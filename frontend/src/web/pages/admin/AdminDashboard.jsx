@@ -16,10 +16,34 @@ import { safeArray, safeString, safeLower, getKeywordMetrics, extractAddress, cl
 import ProviderDashboardAkanTalep from './ProviderDashboard_AkanTalep';
 import TrackerDashboardAkanTalep from './TrackerDashboard_AkanTalep';
 
-const APP_VERSION = 'v1.4.6';
+const APP_VERSION = 'v1.4.7';
 const AI_KEY_STORAGE = 'mobool_ai_api_key';
 const MAX_KEYWORD_CHARS = 1000;
 const MAX_KEYWORD_COUNT = 50;
+
+const DEFAULT_MESSAGE_TEMPLATES = {
+  outreach_sms_template:
+    'Merhaba {providerName}, Mobool üzerinden {location} bölgesinde "{rawText}" konulu yeni bir talep/bildirim (#REQ-{requestId}) bulunmaktadır. Dönüşünüzü rica ederiz.',
+  outreach_whatsapp_template:
+    'Merhaba {providerName}, *{location}* bölgesinde *"{rawText}"* konulu yeni bir talep/bildirim (#REQ-{requestId}) açılmıştır. Müsaitlik ve dönüşünüzü rica ederiz. (Mobool)',
+  outreach_email_template:
+    'Sayın {providerName},\n\nMobool platformu üzerinden {location} bölgesinde "{rawText}" (#REQ-{requestId}) ile ilgili yeni bir kayıt oluşturulmuştur.\n\nBilgi ve dönüşünüzü rica ederiz.\n\nMobool Operasyon'
+};
+
+function fillMessageTemplate(tpl, vars = {}) {
+  const raw = String(tpl || '').trim() || DEFAULT_MESSAGE_TEMPLATES.outreach_sms_template;
+  const replacements = {
+    '{providerName}': String(vars.providerName || '').trim(),
+    '{location}': String(vars.location || 'bölgeniz').trim(),
+    '{rawText}': String(vars.rawText || '').trim(),
+    '{requestId}': String(vars.requestId || '-').trim(),
+    '{entityType}': String(vars.entityType || 'OZEL').trim()
+  };
+  return Object.entries(replacements).reduce(
+    (text, [k, v]) => text.split(k).join(v),
+    raw
+  );
+}
 
 // SWR 5sn yenilemelerinde aynı talep için tekrar API çağrısı yapılmasını ve rate-limit'i önleyen önbellek + seri kuyruk
 const autoTagCache = new Map();
@@ -233,7 +257,7 @@ const MatchedRequestRow = React.memo(({ req, onDelete, localSettings }) => {
 });
 
 // HIZLI İLK 5 MUHATAP ARAMASI + OTOMATİK KURUMSAL/SEKTÖREL ETİKETLEME + CEP/SABİT/HAT/E-POSTA
-function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewProvider }) {
+function WozAgentSearch({ req, activeTags, aiApiKey, messageTemplates, onOutreachSuccess, onViewProvider }) {
   const { API_BASE } = useAuth();
   const [results, setResults] = useState([]);
   const [analysis, setAnalysis] = useState(null);
@@ -248,10 +272,17 @@ function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewPr
   const [sentStatusByIdx, setSentStatusByIdx] = useState({});
   const [cardErrorByIdx, setCardErrorByIdx] = useState({});
 
-  const buildDefaultMessage = (item) => {
+  const buildDefaultMessage = useCallback((item) => {
     const loc = extractAddress(req.location) || item.location || 'bölgeniz';
-    return `Merhaba ${item.name}, Mobool üzerinden ${loc} bölgesinde "${req.raw_text}" konulu yeni bir talep/bildirim (#REQ-${req.id}) bulunmaktadır. Dönüşünüzü rica ederiz.`;
-  };
+    const tpl = messageTemplates?.outreach_sms_template || DEFAULT_MESSAGE_TEMPLATES.outreach_sms_template;
+    return fillMessageTemplate(tpl, {
+      providerName: item.name,
+      location: loc,
+      rawText: req.raw_text || item.matchedTag || 'hizmet talebi',
+      requestId: req.id,
+      entityType: item.entityType || 'OZEL'
+    });
+  }, [req.id, req.location, req.raw_text, messageTemplates]);
 
   const handleAgentSearch = async (forceRefresh = false) => {
     setLoading(true);
@@ -681,7 +712,7 @@ function WozAgentSearch({ req, activeTags, aiApiKey, onOutreachSuccess, onViewPr
 }
 
 // ⭐ AKILLI ETİKETLEME + YENİ ETİKET ÖNERİSİ + FREE TEXT + ÇOKLU TAG DROPDOWN İÇEREN WOZ KARTI ⭐
-const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTags, tagsLoaded, aiApiKey, onOutreachSuccess, onViewProvider }) => {
+const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTags, tagsLoaded, aiApiKey, messageTemplates, onOutreachSuccess, onViewProvider }) => {
   const { API_BASE } = useAuth();
   const [isAddingTag, setIsAddingTag] = useState(false);
   const [newTagText, setNewTagText] = useState('');
@@ -1076,6 +1107,7 @@ const WozCard = React.memo(({ req, onAssign, onAddTag, onRemoveTag, availableTag
         req={req}
         activeTags={localTags}
         aiApiKey={aiApiKey}
+        messageTemplates={messageTemplates}
         onOutreachSuccess={onOutreachSuccess}
         onViewProvider={onViewProvider}
       />
@@ -1172,14 +1204,28 @@ export default function AdminDashboard() {
     pool_lifespan_hours: 72,
     customer_selection_timeout_mins: 60,
     provider_completion_timeout_hours: 48,
-    customer_approval_timeout_hours: 24
+    customer_approval_timeout_hours: 24,
+    ...DEFAULT_MESSAGE_TEMPLATES
   });
 
   useEffect(() => {
     if (rawSettings?.settings) {
-      setLocalSettings(prev => ({ ...prev, ...rawSettings.settings }));
+      const s = rawSettings.settings;
+      setLocalSettings(prev => ({
+        ...prev,
+        ...s,
+        outreach_sms_template: String(s.outreach_sms_template || '').trim() || prev.outreach_sms_template || DEFAULT_MESSAGE_TEMPLATES.outreach_sms_template,
+        outreach_whatsapp_template: String(s.outreach_whatsapp_template || '').trim() || prev.outreach_whatsapp_template || DEFAULT_MESSAGE_TEMPLATES.outreach_whatsapp_template,
+        outreach_email_template: String(s.outreach_email_template || '').trim() || prev.outreach_email_template || DEFAULT_MESSAGE_TEMPLATES.outreach_email_template
+      }));
     }
   }, [rawSettings]);
+
+  const activeMessageTemplates = useMemo(() => ({
+    outreach_sms_template: localSettings.outreach_sms_template || DEFAULT_MESSAGE_TEMPLATES.outreach_sms_template,
+    outreach_whatsapp_template: localSettings.outreach_whatsapp_template || DEFAULT_MESSAGE_TEMPLATES.outreach_whatsapp_template,
+    outreach_email_template: localSettings.outreach_email_template || DEFAULT_MESSAGE_TEMPLATES.outreach_email_template
+  }), [localSettings]);
 
   const [sortConfig, setSortConfig] = useState({ key: 'id', direction: 'desc' });
   const [wozAssignModalReq, setWozAssignModalReq] = useState(null);
@@ -1378,6 +1424,12 @@ export default function AdminDashboard() {
     } catch (err) { 
       alert('Hata oluştu.'); 
     } 
+  };
+
+  const handleResetTemplateToDefault = (key) => {
+    const defVal = DEFAULT_MESSAGE_TEMPLATES[key];
+    if (!defVal) return;
+    setLocalSettings(prev => ({ ...prev, [key]: defVal }));
   };
   
   const filteredProviders = useMemo(() => safeArray(providers).filter(p => { if(!p) return false; const q = safeLower(searchProviderText).trim(); if (!q) return true; return safeLower(p.name).includes(q) || safeLower(p.phone).includes(q) || safeArray(p.service_keywords).some(k => safeLower(k).includes(q)); }), [providers, searchProviderText]);
@@ -1703,6 +1755,7 @@ export default function AdminDashboard() {
                   availableTags={tags}
                   tagsLoaded={Boolean(rawTags)}
                   aiApiKey={aiApiKey}
+                  messageTemplates={activeMessageTemplates}
                   onOutreachSuccess={handleAgentOutreachSuccess}
                   onViewProvider={handleViewSavedProvider}
                 />
@@ -2132,6 +2185,111 @@ export default function AdminDashboard() {
 
             <div className="text-[11px] text-neutral-500 font-mono bg-neutral-50 border border-neutral-200/80 rounded-lg px-3 py-2">
               Desteklenen önekler: <strong>AIza</strong> → Gemini 2.5 Flash (Web Arama) | <strong>sk-</strong> → OpenAI GPT-4.1 Mini (Hızlı Web Arama) | <strong>sk-ant-</strong> → Claude Sonnet 5.5 | <strong>sk-or-</strong> → OpenRouter | <strong>gsk_</strong> → Groq
+            </div>
+          </div>
+
+          {/* SAĞLAYICI BİLDİRİM MESAJ ŞABLONLARI (SMS / WHATSAPP / E-POSTA) */}
+          <div className="bg-white p-5 rounded-2xl border shadow-sm space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center space-x-2">
+                <MessageSquare className="text-blue-900" size={18} />
+                <h3 className="font-bold text-neutral-950">Sağlayıcı Bildirim Mesaj Parametreleri (SMS / WhatsApp / E-posta)</h3>
+              </div>
+              <span className="text-[10px] font-mono text-neutral-500 bg-neutral-100 border border-neutral-200 px-2 py-1 rounded-lg">
+                Değişkenler: {'{providerName}'} {'{location}'} {'{rawText}'} {'{requestId}'} {'{entityType}'}
+              </span>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div className="p-3 bg-neutral-50 rounded-xl border border-neutral-200 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="font-bold text-neutral-900">
+                    SMS Mesaj Gövdesi <span className="text-[10px] font-mono text-neutral-400 ml-1">outreach_sms_template</span>
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleResetTemplateToDefault('outreach_sms_template')}
+                      className="px-2.5 py-1 bg-white border border-neutral-200 hover:bg-neutral-100 text-neutral-600 rounded-lg text-[11px] font-semibold cursor-pointer"
+                    >
+                      Varsayılan
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSaveSystemSetting('outreach_sms_template', localSettings.outreach_sms_template)}
+                      className="px-3 py-1 bg-neutral-950 hover:bg-neutral-800 text-white rounded-lg text-[11px] font-semibold cursor-pointer"
+                    >
+                      Kaydet
+                    </button>
+                  </div>
+                </div>
+                <textarea
+                  rows={2}
+                  value={localSettings.outreach_sms_template || ''}
+                  onChange={(e) => setLocalSettings({ ...localSettings, outreach_sms_template: e.target.value })}
+                  className="w-full p-2.5 text-xs rounded-lg border border-neutral-200 bg-white outline-none focus:border-neutral-950 resize-none"
+                />
+              </div>
+
+              <div className="p-3 bg-neutral-50 rounded-xl border border-neutral-200 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="font-bold text-neutral-900">
+                    WhatsApp Mesaj Gövdesi <span className="text-[10px] font-mono text-neutral-400 ml-1">outreach_whatsapp_template</span>
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleResetTemplateToDefault('outreach_whatsapp_template')}
+                      className="px-2.5 py-1 bg-white border border-neutral-200 hover:bg-neutral-100 text-neutral-600 rounded-lg text-[11px] font-semibold cursor-pointer"
+                    >
+                      Varsayılan
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSaveSystemSetting('outreach_whatsapp_template', localSettings.outreach_whatsapp_template)}
+                      className="px-3 py-1 bg-neutral-950 hover:bg-neutral-800 text-white rounded-lg text-[11px] font-semibold cursor-pointer"
+                    >
+                      Kaydet
+                    </button>
+                  </div>
+                </div>
+                <textarea
+                  rows={2}
+                  value={localSettings.outreach_whatsapp_template || ''}
+                  onChange={(e) => setLocalSettings({ ...localSettings, outreach_whatsapp_template: e.target.value })}
+                  className="w-full p-2.5 text-xs rounded-lg border border-neutral-200 bg-white outline-none focus:border-neutral-950 resize-none"
+                />
+              </div>
+
+              <div className="p-3 bg-neutral-50 rounded-xl border border-neutral-200 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="font-bold text-neutral-900">
+                    E-posta Mesaj Gövdesi <span className="text-[10px] font-mono text-neutral-400 ml-1">outreach_email_template</span>
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleResetTemplateToDefault('outreach_email_template')}
+                      className="px-2.5 py-1 bg-white border border-neutral-200 hover:bg-neutral-100 text-neutral-600 rounded-lg text-[11px] font-semibold cursor-pointer"
+                    >
+                      Varsayılan
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSaveSystemSetting('outreach_email_template', localSettings.outreach_email_template)}
+                      className="px-3 py-1 bg-neutral-950 hover:bg-neutral-800 text-white rounded-lg text-[11px] font-semibold cursor-pointer"
+                    >
+                      Kaydet
+                    </button>
+                  </div>
+                </div>
+                <textarea
+                  rows={3}
+                  value={localSettings.outreach_email_template || ''}
+                  onChange={(e) => setLocalSettings({ ...localSettings, outreach_email_template: e.target.value })}
+                  className="w-full p-2.5 text-xs rounded-lg border border-neutral-200 bg-white outline-none focus:border-neutral-950 resize-none"
+                />
+              </div>
             </div>
           </div>
 

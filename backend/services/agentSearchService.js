@@ -8,6 +8,15 @@ const ALLOW_RAILWAY_ENV_AI_KEY = false;
 const searchResultCache = new Map();
 const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
 
+const DEFAULT_OUTREACH_TEMPLATES = {
+  outreach_sms_template:
+    'Merhaba {providerName}, Mobool üzerinden {location} bölgesinde "{rawText}" konulu yeni bir talep/bildirim (#REQ-{requestId}) bulunmaktadır. Dönüşünüzü rica ederiz.',
+  outreach_whatsapp_template:
+    'Merhaba {providerName}, *{location}* bölgesinde *"{rawText}"* konulu yeni bir talep/bildirim (#REQ-{requestId}) açılmıştır. Müsaitlik ve dönüşünüzü rica ederiz. (Mobool)',
+  outreach_email_template:
+    'Sayın {providerName},\n\nMobool platformu üzerinden {location} bölgesinde "{rawText}" (#REQ-{requestId}) ile ilgili yeni bir kayıt oluşturulmuştur.\n\nBilgi ve dönüşünüzü rica ederiz.\n\nMobool Operasyon'
+};
+
 function trLower(str) {
   return String(str || '').toLocaleLowerCase('tr-TR').trim();
 }
@@ -186,21 +195,27 @@ function parseJsonSafely(rawText) {
 function buildDirectTop5Prompt({ keywords, location, cleanTags }) {
   const locText = location.trim() || 'İstanbul, Türkiye';
   const kwText = keywords.trim() || cleanTags.join(', ') || 'Genel talep';
-  const tagLine = cleanTags.length ? `Etiketler: ${cleanTags.join(', ')}` : '';
+  const tagLine = cleanTags.length ? `Mevcut Etiketler: ${cleanTags.join(', ')}` : '';
 
   return [
     `Lokasyon: ${locText}`,
     `Talep/Bildirim: "${kwText}"`,
     tagLine,
     '',
-    'Görev: Web aramasıyla bu talebin muhatabı olan EN UYGUN İLK 5 kurum veya yerel işletmeyi ve tüm iletişim bilgilerini (cep, sabit tel, kısa hat, e-posta, web) SADECE geçerli JSON olarak döndür.',
-    '- Belediye/kamu bildirimi ise (tabela düşmüş, trafik levhası, sokak lambası, kaldırım, çöp vb.): ilgili İLÇE BELEDİYESİ (Zabıta/Fen İşleri/Çözüm Merkezi), BÜYÜKŞEHİR BELEDİYESİ (ör. İBB Alo 153) ve gerekirse Karayolları/özel sağlayıcıyı getir.',
-    '- Özel sektör talebi ise (kiralık daire -> Emlak Ofisleri, kombi arıza -> Kombi Servisi vb.): ilan portallarını (sahibinden, hepsiemlak, armut) değil doğrudan gerçek yerel işletmeleri getir.',
+    'Görev: Web aramasıyla bu talebin muhatabı olan EN UYGUN İLK 5 kurum veya yerel işletmeyi, tüm iletişim bilgilerini (cep, sabit tel, kısa hat, e-posta, web) ve bu muhataplara karşılık gelen BÜYÜK HARF kurumsal/sektörel etiketleri ("autoTags") SADECE geçerli JSON olarak döndür.',
+    '- Etiket ("autoTags" ve "matchedTag") Kuralları (BÜYÜK HARF, kısa ve net):',
+    '  * Yol, kaldırım, tabela, çöp, park, altyapı gibi belediye işlerinde belediyeler bulunuyorsa -> ["BELEDİYE"]',
+    '  * Pazar yeri sorunu, meyve/sebze denetimi, seyyar satıcı, işgaliye gibi durumlarda -> ["BELEDİYE", "ZABITA"]',
+    '  * Kiralık veya satılık ev/daire/dükkan için emlakçılar listeleniyorsa -> ["EMLAK"]',
+    '  * Güvenlik, asayiş, şüpheli durum, kavga, huzur bozma gibi konularda -> ["EMNİYET", "ASAYİŞ"] (gerekirse "VALİLİK" ekle)',
+    '  * Şehirlerarası yol / otoyol ise -> ["KARAYOLLARI", "BELEDİYE"]',
+    '  * Özel sektör tamir/hizmetlerinde -> ilgili meslek etiketi (örn: ["KOMBİ SERVİSİ"], ["SU TESİSATI"], ["ELEKTRİK"])',
+    '- İlan portallarını (sahibinden, hepsiemlak, armut) değil doğrudan muhatap kurum/işletmeleri getir.',
     '- Can/mal güvenliği riski varsa "isEmergency": true yap.',
     '- Bulamadığın iletişim alanı için "" yaz, asla uydurma.',
     '',
     'JSON Şeması:',
-    '{"analysis":{"scope":"KAMU|OZEL_SEKTOR|KARMA","mainCategory":"Ana Kategori","subCategory":"Alt Kategori","suggestedTag":"Etiket","isEmergency":false,"emergencyNote":""},"results":[{"name":"Kurum/Firma Adı","entityType":"KAMU|OZEL","mobile":"05xx... veya boş","landline":"02xx/03xx/04xx/0850/444... veya boş","phone":"153/112 kısa hat veya diğer tel","email":"... veya boş","website":"https://... veya boş","location":"İlçe, İl","matchedTag":"Etiket","reason":"Kısa gerekçe"}]}'
+    '{"analysis":{"scope":"KAMU|OZEL_SEKTOR|KARMA","mainCategory":"Ana Kategori","subCategory":"Alt Kategori","suggestedTag":"ANA ETİKET","autoTags":["ETİKET1","ETİKET2"],"isEmergency":false,"emergencyNote":""},"results":[{"name":"Kurum/Firma Adı","entityType":"KAMU|OZEL","mobile":"05xx... veya boş","landline":"02xx/03xx/04xx/0850/444... veya boş","phone":"153/112 kısa hat veya diğer tel","email":"... veya boş","website":"https://... veya boş","location":"İlçe, İl","matchedTag":"ETİKET1","reason":"Kısa gerekçe"}]}'
   ].filter(Boolean).join('\n');
 }
 
@@ -212,7 +227,7 @@ function buildCompactFormatterPrompt(rawText, location) {
     '',
     String(rawText || '').slice(0, 4500)
   ].join('\n');
-} 
+}
 
 async function fetchOpenAIWithRetry(url, apiKey, payload, maxRetries = 1) {
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -341,7 +356,7 @@ async function runFastProviderSearch({ provider, apiKey, model, prompt, location
     }
   }
 
-if (provider === 'openai') {
+  if (provider === 'openai') {
     const data = await fetchOpenAIWithRetry('https://api.openai.com/v1/responses', apiKey, {
       model,
       temperature: 0.1,
@@ -374,6 +389,124 @@ if (provider === 'openai') {
   return parseJsonSafely(jsonText);
 }
 
+// =====================================================================
+// VERİTABANI YARDIMCILARI, TAKSONOMİ & OTOMATİK ETİKET ATAMA
+// =====================================================================
+
+const tableSchemaCache = new Map();
+let resolvedTagsTableName = null;
+
+async function getTableSchema(tableName) {
+  if (tableSchemaCache.has(tableName)) return tableSchemaCache.get(tableName);
+  const res = await pool.query(
+    `SELECT column_name, data_type, udt_name
+     FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = $1`,
+    [tableName]
+  );
+  const schema = new Map();
+  for (const row of res.rows) {
+    schema.set(row.column_name, {
+      data_type: String(row.data_type || '').toLowerCase(),
+      udt_name: String(row.udt_name || '').toLowerCase()
+    });
+  }
+  tableSchemaCache.set(tableName, schema);
+  return schema;
+}
+
+function formatArrayForColumn(colMeta, arr) {
+  const list = Array.isArray(arr) ? arr : [];
+  if (!colMeta) return list;
+  if (colMeta.data_type === 'array' || colMeta.udt_name.startsWith('_')) return list;
+  if (colMeta.data_type === 'jsonb' || colMeta.data_type === 'json') return JSON.stringify(list);
+  return list.join(', ');
+}
+
+function toSafeArray(val) {
+  if (Array.isArray(val)) return val.map((v) => String(v || '').trim()).filter(Boolean);
+  if (typeof val === 'string' && val.trim()) {
+    try {
+      const parsed = JSON.parse(val);
+      if (Array.isArray(parsed)) return parsed.map((v) => String(v || '').trim()).filter(Boolean);
+    } catch {}
+    return val.split(',').map((v) => v.trim()).filter(Boolean);
+  }
+  return [];
+}
+
+function cleanStringArray(arr) {
+  return Array.from(
+    new Set(
+      (Array.isArray(arr) ? arr : [])
+        .map((v) => String(v || '').replace(/^#/, '').trim().toLocaleLowerCase('tr-TR'))
+        .filter(Boolean)
+    )
+  );
+}
+
+async function resolveTagsTable() {
+  if (resolvedTagsTableName) return resolvedTagsTableName;
+  const res = await pool.query(
+    `SELECT table_name FROM information_schema.tables
+     WHERE table_schema = 'public' AND table_name IN ('lookup_tags', 'tags')
+     ORDER BY CASE WHEN table_name = 'lookup_tags' THEN 0 ELSE 1 END
+     LIMIT 1`
+  );
+  resolvedTagsTableName = res.rows[0]?.table_name || 'lookup_tags';
+  return resolvedTagsTableName;
+}
+
+async function confirmAndSaveTag({ tag_name, keywords = [] }) {
+  const cleanName = String(tag_name || '').replace(/^#/, '').trim();
+  if (!cleanName || /^genel[_\s-]*bildirim$/i.test(cleanName)) {
+    const err = new Error('Geçerli bir etiket adı gerekli.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const tableName = await resolveTagsTable();
+  const schema = await getTableSchema(tableName);
+  if (schema.size === 0) throw new Error(`${tableName} tablosu bulunamadı.`);
+
+  const nameCol = schema.has('tag_name') ? 'tag_name' : 'name';
+  const cleanKws = cleanStringArray([
+    cleanName,
+    ...(Array.isArray(keywords) ? keywords : String(keywords || '').split(','))
+  ]).slice(0, 25);
+
+  const existingRes = await pool.query(
+    `SELECT * FROM ${tableName} WHERE LOWER(${nameCol}) = LOWER($1) LIMIT 1`,
+    [cleanName]
+  );
+
+  if (existingRes.rows.length > 0) {
+    const existing = existingRes.rows[0];
+    if (schema.has('keywords')) {
+      const mergedKws = cleanStringArray([...toSafeArray(existing.keywords), ...cleanKws]).slice(0, 30);
+      const updRes = await pool.query(
+        `UPDATE ${tableName} SET keywords = $1 WHERE id = $2 RETURNING *`,
+        [formatArrayForColumn(schema.get('keywords'), mergedKws), existing.id]
+      );
+      return { status: 'UPDATED', tag: updRes.rows[0] };
+    }
+    return { status: 'EXISTING', tag: existing };
+  }
+
+  const record = { [nameCol]: cleanName };
+  if (schema.has('keywords')) record.keywords = formatArrayForColumn(schema.get('keywords'), cleanKws);
+  if (schema.has('is_active')) record.is_active = true;
+
+  const cols = Object.keys(record);
+  const placeholders = cols.map((_, idx) => `$${idx + 1}`).join(', ');
+  const insRes = await pool.query(
+    `INSERT INTO ${tableName} (${cols.join(', ')}) VALUES (${placeholders}) RETURNING *`,
+    cols.map((c) => record[c])
+  );
+
+  return { status: 'CREATED', tag: insRes.rows[0] };
+}
+
 function toTrUpperTag(raw) {
   return String(raw || '')
     .replace(/^#/, '')
@@ -393,7 +526,6 @@ function deriveDomainAutoTags({ rawAutoTags = [], suggestedTag = '', results = [
     if (clean && !/^GENEL[_\s-]*BİLDİRİM$/i.test(clean)) tagSet.add(clean);
   }
 
-  // Sonuç isimleri ve talep metninden kurumsal/sektörel ana etiketleri güvenceye al
   const combinedCorpus = trLower(
     [keywords, ...results.map((r) => `${r.name || ''} ${r.matchedTag || ''} ${r.reason || ''}`)].join(' ')
   );
@@ -427,7 +559,6 @@ async function autoAssignTagsToRequest({ requestId, tags = [], keywords = '' }) 
   const cleanTags = Array.from(new Set(tags.map(toTrUpperTag).filter(Boolean)));
   if (cleanTags.length === 0) return [];
 
-  // 1) Yeni etiketleri lookup_tags taksonomisine de kaydet (yoksa ekler, varsa anahtar kelimeyi birleştirir)
   const kwTokens = cleanStringArray(
     String(keywords || '')
       .split(/[^a-zçğıöşüA-ZÇĞIÖŞÜ0-9]+/)
@@ -442,7 +573,6 @@ async function autoAssignTagsToRequest({ requestId, tags = [], keywords = '' }) 
     }
   }
 
-  // 2) Talebin (requests.tags) üzerine otomatik ekle
   if (reqId) {
     try {
       const upd = await pool.query(
@@ -545,7 +675,6 @@ async function searchProvidersByRequest({ requestId = null, keywords = '', locat
     emergencyNote: String(rawAnalysis.emergencyNote || '').trim()
   };
 
-  // Bulunan muhataplara göre etiketleri talebe ve lookup_tags tablosuna otomatik ata
   const updatedRequestTags = await autoAssignTagsToRequest({
     requestId,
     tags: autoTags,
@@ -776,48 +905,47 @@ async function suggestOrMatchTags({ keywords = '', location = '', existingTags =
 }
 
 // =====================================================================
-// VERİTABANI YARDIMCILARI, SMS/E-POSTA SİMÜLASYONU VE SAĞLAYICI KAYDI
+// MESAJ ŞABLONU ÇÖZÜMLEYİCİ, SMS/E-POSTA SİMÜLASYONU & SAĞLAYICI KAYDI
 // =====================================================================
 
-const tableSchemaCache = new Map();
+function renderOutreachTemplate(templateStr, vars = {}) {
+  const base = String(templateStr || '').trim() || DEFAULT_OUTREACH_TEMPLATES.outreach_sms_template;
+  const map = {
+    '{providerName}': String(vars.providerName || '').trim(),
+    '{location}': String(vars.location || 'bölgeniz').trim(),
+    '{rawText}': String(vars.rawText || vars.matchedTag || 'hizmet talebi').trim(),
+    '{requestId}': String(vars.requestId || '-').trim(),
+    '{entityType}': String(vars.entityType || 'OZEL').trim()
+  };
 
-async function getTableSchema(tableName) {
-  if (tableSchemaCache.has(tableName)) return tableSchemaCache.get(tableName);
-  const res = await pool.query(
-    `SELECT column_name, data_type, udt_name
-     FROM information_schema.columns
-     WHERE table_schema = 'public' AND table_name = $1`,
-    [tableName]
+  return Object.entries(map).reduce(
+    (acc, [token, val]) => acc.split(token).join(val),
+    base
   );
-  const schema = new Map();
-  for (const row of res.rows) {
-    schema.set(row.column_name, {
-      data_type: String(row.data_type || '').toLowerCase(),
-      udt_name: String(row.udt_name || '').toLowerCase()
-    });
-  }
-  tableSchemaCache.set(tableName, schema);
-  return schema;
 }
 
-function formatArrayForColumn(colMeta, arr) {
-  const list = Array.isArray(arr) ? arr : [];
-  if (!colMeta) return list;
-  if (colMeta.data_type === 'array' || colMeta.udt_name.startsWith('_')) return list;
-  if (colMeta.data_type === 'jsonb' || colMeta.data_type === 'json') return JSON.stringify(list);
-  return list.join(', ');
-}
-
-function toSafeArray(val) {
-  if (Array.isArray(val)) return val.map((v) => String(v || '').trim()).filter(Boolean);
-  if (typeof val === 'string' && val.trim()) {
-    try {
-      const parsed = JSON.parse(val);
-      if (Array.isArray(parsed)) return parsed.map((v) => String(v || '').trim()).filter(Boolean);
-    } catch {}
-    return val.split(',').map((v) => v.trim()).filter(Boolean);
+async function getOutreachTemplatesFromDb() {
+  const templates = { ...DEFAULT_OUTREACH_TEMPLATES };
+  try {
+    const res = await pool.query('SELECT * FROM system_settings LIMIT 100');
+    if (res.rows.length > 0 && 'setting_key' in res.rows[0] && 'setting_value' in res.rows[0]) {
+      for (const row of res.rows) {
+        if (row.setting_key in templates && String(row.setting_value || '').trim()) {
+          templates[row.setting_key] = String(row.setting_value).trim();
+        }
+      }
+    } else if (res.rows.length > 0) {
+      const firstRow = res.rows[0];
+      for (const key of Object.keys(templates)) {
+        if (firstRow[key] && String(firstRow[key]).trim()) {
+          templates[key] = String(firstRow[key]).trim();
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[OUTREACH TEMPLATES] system_settings okuma uyarısı:', err.message);
   }
-  return [];
+  return templates;
 }
 
 function normalizePhoneForStorage(raw) {
@@ -831,16 +959,6 @@ function normalizePhoneForStorage(raw) {
 
 function isRealEmail(raw) {
   return Boolean(cleanEmailText(raw));
-}
-
-function cleanStringArray(arr) {
-  return Array.from(
-    new Set(
-      (Array.isArray(arr) ? arr : [])
-        .map((v) => String(v || '').replace(/^#/, '').trim().toLocaleLowerCase('tr-TR'))
-        .filter(Boolean)
-    )
-  );
 }
 
 function parseCityDistrict(locationStr) {
@@ -1080,20 +1198,34 @@ async function saveProviderAndSendOutreach({ candidate = {}, request = {}, chann
   const reqId = request?.id || '';
   const reqLoc = String(request?.location || candidate.location || 'bölgeniz').trim();
   const reqText = String(request?.raw_text || candidate.matchedTag || 'hizmet talebi').trim();
-  const finalMessage = String(customMessage || '').trim() ||
-    `Merhaba ${name}, Mobool üzerinden ${reqLoc} bölgesinde "${reqText}" konulu yeni bir talep/bildirim (#REQ-${reqId}) bulunmaktadır. Dönüşünüzü rica ederiz.`;
+  const tplVars = {
+    providerName: name,
+    location: reqLoc,
+    rawText: reqText,
+    requestId: reqId,
+    entityType: candidate.entityType || 'OZEL'
+  };
+  const dbTemplates = await getOutreachTemplatesFromDb();
+
+  const resolvedSmsMessage =
+    String(customMessage || '').trim() ||
+    renderOutreachTemplate(dbTemplates.outreach_sms_template, tplVars);
+
+  const resolvedEmailMessage =
+    String(customMessage || '').trim() ||
+    renderOutreachTemplate(dbTemplates.outreach_email_template, tplVars);
 
   const dispatches = [];
   const warnings = [];
 
   if (wantSms) {
     if (targetPhone) {
-      const smsRes = await sendSmsAdapter({ to: targetPhone, message: finalMessage, requestId: reqId, providerName: name });
+      const smsRes = await sendSmsAdapter({ to: targetPhone, message: resolvedSmsMessage, requestId: reqId, providerName: name });
       dispatches.push(smsRes);
       await logNotificationToDb({
         requestId: reqId,
         recipient: targetPhone,
-        body: `[SIMÜLASYON SMS | AI Kayıt #${provider.id}: ${name}] ${finalMessage}`,
+        body: `[SIMÜLASYON SMS | AI Kayıt #${provider.id}: ${name}] ${resolvedSmsMessage}`,
         status: 'SIMULATED_SMS'
       });
     } else {
@@ -1104,12 +1236,12 @@ async function saveProviderAndSendOutreach({ candidate = {}, request = {}, chann
   if (wantEmail) {
     if (validEmail) {
       const subject = `Mobool Yeni Talep / Bildirim (#REQ-${reqId}) - ${reqLoc}`;
-      const emailRes = await sendEmailAdapter({ to: validEmail, subject, message: finalMessage, requestId: reqId, providerName: name });
+      const emailRes = await sendEmailAdapter({ to: validEmail, subject, message: resolvedEmailMessage, requestId: reqId, providerName: name });
       dispatches.push(emailRes);
       await logNotificationToDb({
         requestId: reqId,
         recipient: validEmail,
-        body: `[SIMÜLASYON E-POSTA | AI Kayıt #${provider.id} | Konu: ${subject}] ${finalMessage}`,
+        body: `[SIMÜLASYON E-POSTA | AI Kayıt #${provider.id} | Konu: ${subject}] ${resolvedEmailMessage}`,
         status: 'SIMULATED_EMAIL'
       });
     } else {
@@ -1415,76 +1547,12 @@ async function reviseOfferAndReturnToPool({
 // MÜŞTERİ ETİKET ÖNERİSİ (PASİF) & TAG KAYDI
 // =====================================================================
 
-let resolvedTagsTableName = null;
-
-async function resolveTagsTable() {
-  if (resolvedTagsTableName) return resolvedTagsTableName;
-  const res = await pool.query(
-    `SELECT table_name FROM information_schema.tables
-     WHERE table_schema = 'public' AND table_name IN ('lookup_tags', 'tags')
-     ORDER BY CASE WHEN table_name = 'lookup_tags' THEN 0 ELSE 1 END
-     LIMIT 1`
-  );
-  resolvedTagsTableName = res.rows[0]?.table_name || 'lookup_tags';
-  return resolvedTagsTableName;
-}
-
 async function suggestCustomerRequestTags() {
   return {
     mode: 'disabled',
     suggestions: [],
     message: 'Müşteri tarafı AI etiket önerisi pasif durumda.'
   };
-}
-
-async function confirmAndSaveTag({ tag_name, keywords = [] }) {
-  const cleanName = String(tag_name || '').replace(/^#/, '').trim();
-  if (!cleanName || /^genel[_\s-]*bildirim$/i.test(cleanName)) {
-    const err = new Error('Geçerli bir etiket adı gerekli.');
-    err.statusCode = 400;
-    throw err;
-  }
-
-  const tableName = await resolveTagsTable();
-  const schema = await getTableSchema(tableName);
-  if (schema.size === 0) throw new Error(`${tableName} tablosu bulunamadı.`);
-
-  const nameCol = schema.has('tag_name') ? 'tag_name' : 'name';
-  const cleanKws = cleanStringArray([
-    cleanName,
-    ...(Array.isArray(keywords) ? keywords : String(keywords || '').split(','))
-  ]).slice(0, 25);
-
-  const existingRes = await pool.query(
-    `SELECT * FROM ${tableName} WHERE LOWER(${nameCol}) = LOWER($1) LIMIT 1`,
-    [cleanName]
-  );
-
-  if (existingRes.rows.length > 0) {
-    const existing = existingRes.rows[0];
-    if (schema.has('keywords')) {
-      const mergedKws = cleanStringArray([...toSafeArray(existing.keywords), ...cleanKws]).slice(0, 30);
-      const updRes = await pool.query(
-        `UPDATE ${tableName} SET keywords = $1 WHERE id = $2 RETURNING *`,
-        [formatArrayForColumn(schema.get('keywords'), mergedKws), existing.id]
-      );
-      return { status: 'UPDATED', tag: updRes.rows[0] };
-    }
-    return { status: 'EXISTING', tag: existing };
-  }
-
-  const record = { [nameCol]: cleanName };
-  if (schema.has('keywords')) record.keywords = formatArrayForColumn(schema.get('keywords'), cleanKws);
-  if (schema.has('is_active')) record.is_active = true;
-
-  const cols = Object.keys(record);
-  const placeholders = cols.map((_, idx) => `$${idx + 1}`).join(', ');
-  const insRes = await pool.query(
-    `INSERT INTO ${tableName} (${cols.join(', ')}) VALUES (${placeholders}) RETURNING *`,
-    cols.map((c) => record[c])
-  );
-
-  return { status: 'CREATED', tag: insRes.rows[0] };
 }
 
 module.exports = {
@@ -1496,5 +1564,7 @@ module.exports = {
   getProviderProfile,
   updateProviderProfile,
   reviseOfferAndReturnToPool,
-  detectProviderFromKey
+  detectProviderFromKey,
+  renderOutreachTemplate,
+  DEFAULT_OUTREACH_TEMPLATES
 };
