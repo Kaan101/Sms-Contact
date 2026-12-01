@@ -582,6 +582,67 @@ export default function TrackerDashboard() {
     }
   };
 
+
+  // MATCHED aşamasında "Yeni Teklif Ver" formları: { [reqId]: { budget, targetDate, description, isOpen } }
+  const [rebidForms, setRebidForms] = useState({});
+
+  const toggleRebidForm = (req) => {
+    setRebidForms(prev => {
+      const current = prev[req.id];
+      if (current?.isOpen) {
+        return { ...prev, [req.id]: { ...current, isOpen: false } };
+      }
+      let formattedDate = '';
+      const rawDate = req.provider_target_date || req.matched_target_date;
+      if (rawDate) {
+        try {
+          const d = new Date(rawDate);
+          formattedDate = new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+        } catch {}
+      }
+      return {
+        ...prev,
+        [req.id]: {
+          budget: req.provider_budget ?? req.matched_budget ?? '',
+          targetDate: formattedDate,
+          description: req.provider_description || '',
+          isOpen: true
+        }
+      };
+    });
+  };
+
+  const updateRebidField = (reqId, field, value) => {
+    setRebidForms(prev => ({
+      ...prev,
+      [reqId]: { ...prev[reqId], [field]: value }
+    }));
+  };
+
+  const handleSubmitRebid = async (reqId) => {
+    const actionKey = `rebid_${reqId}`;
+    setActionLoadingKey(actionKey);
+    const form = rebidForms[reqId] || {};
+
+    try {
+      await axios.post(`${API_BASE}/agent/requests/${reqId}/re-bid`, {
+        providerId: resolvedProviderId,
+        providerBudget: form.budget !== '' && form.budget !== undefined ? parseFloat(form.budget) : null,
+        providerCurrency: 'TRY',
+        providerTargetDate: form.targetDate ? new Date(form.targetDate).toISOString() : null,
+        providerDescription: form.description || ''
+      });
+      showFeedback(actionKey, 'success', 'Yeni teklif iletildi, havuza döndü');
+      setRebidForms(prev => ({ ...prev, [reqId]: { ...prev[reqId], isOpen: false } }));
+      mutateAssigned();
+      mutatePool();
+    } catch (err) {
+      showFeedback(actionKey, 'error', err.response?.data?.error || 'Yeni teklif gönderilemedi');
+    } finally {
+      setActionLoadingKey(null);
+    }
+  };
+
   // ⭐ 2. SAĞLAYICI KABUL ETME & DETAYLARI KESİNLEŞTİRME
   const handleAcceptRequest = async (req, customBid) => {
     const actionKey = `accept_${req.id}`;

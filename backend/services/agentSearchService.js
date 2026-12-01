@@ -24,7 +24,7 @@ function detectProviderFromKey(rawKey = '') {
     return { provider: 'gemini', label: 'Google Gemini (Web Arama)', model: 'gemini-2.5-flash' };
   }
   if (key.startsWith('sk-ant-')) {
-    return { provider: 'anthropic', label: 'Anthropic Claude', model: 'claude-sonnet-4-5' };
+    return { provider: 'anthropic', label: 'Anthropic Claude', model: 'claude-sonnet-5-5' };
   }
   if (key.startsWith('sk-or-')) {
     return { provider: 'openrouter', label: 'OpenRouter', model: 'google/gemini-2.5-flash' };
@@ -89,7 +89,6 @@ function formatLandlinePhone(raw) {
   if (/^[2348]\d{9}$/.test(digits)) {
     return `0${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 8)} ${digits.slice(8, 10)}`;
   }
-
   return '';
 }
 
@@ -126,7 +125,6 @@ function extractContactsFromHtml(html) {
   const result = { phone: '', landline: '', email: '' };
   if (!html) return result;
 
-  // 1) E-posta çıkarımı (mailto: -> sayfa metni)
   const mailtoMatches = [...html.matchAll(/mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/gi)];
   for (const m of mailtoMatches) {
     const candidate = decodeURIComponent(m[1] || '').trim().toLowerCase();
@@ -148,7 +146,6 @@ function extractContactsFromHtml(html) {
     }
   }
 
-  // 2) WhatsApp bağlantılarından GSM numarası çek
   const waMatches = [
     ...html.matchAll(/(?:wa\.me\/|whatsapp\.com\/send\?[^"']*?phone=)(\+?[\d\s()-]{10,16})/gi)
   ];
@@ -160,7 +157,6 @@ function extractContactsFromHtml(html) {
     }
   }
 
-  // 3) tel: bağlantılarından hem cep (05xx) hem sabit hat çek
   const telMatches = [...html.matchAll(/href=["']tel:([^"']+)["']/gi)];
   for (const m of telMatches) {
     const candidate = decodeURIComponent(m[1] || '').replace(/[^\d+\s()-]/g, '').trim();
@@ -175,7 +171,6 @@ function extractContactsFromHtml(html) {
     if (result.phone && result.landline) break;
   }
 
-  // 4) Sayfa metninde eksik kalan cep telefonu veya sabit hattı tara
   if (!result.phone || !result.landline) {
     const plainText = html
       .replace(/<script[\s\S]*?<\/script>/gi, ' ')
@@ -316,7 +311,7 @@ async function enrichCandidateContacts(item) {
 }
 
 // =====================================================================
-// 1. VE 2. AŞAMA PROMPTLAR (BÖLÜM 1: EN YAKIN 4 | BÖLÜM 2: CEP TELEFONLU)
+// 1. VE 2. AŞAMA PROMPTLAR (EN YAKIN 4 + CEP TELEFONLU 4)
 // =====================================================================
 
 function buildResearchPrompt({ keywords, location, cleanTags, searchMode = 'nearest', excludeNames = [] }) {
@@ -344,7 +339,6 @@ function buildResearchPrompt({ keywords, location, cleanTags, searchMode = 'near
     ].filter(Boolean).join('\n');
   }
 
-  // searchMode === 'nearest': En yakın 4 için telefon (cep veya sabit) ya da e-posta yeterli
   return [
     'Türkiye hizmet piyasası için Google/web araması yaparak hedef lokasyona EN YAKIN gerçek hizmet sağlayıcıları bul.',
     `Hedef Lokasyon: ${locText}`,
@@ -434,16 +428,10 @@ async function callProviderJson({ provider, apiKey, model, prompt }) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
     const res = await fetch(url, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey
-      },
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
       body: JSON.stringify({
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature: 0.1,
-          responseMimeType: 'application/json'
-        }
+        generationConfig: { temperature: 0.1, responseMimeType: 'application/json' }
       })
     });
     const data = await res.json();
@@ -454,10 +442,7 @@ async function callProviderJson({ provider, apiKey, model, prompt }) {
   if (provider === 'openai') {
     const res = await fetch('https://api.openai.com/v1/chat/completions', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`
-      },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({
         model,
         response_format: { type: 'json_object' },
@@ -479,7 +464,7 @@ async function callProviderJson({ provider, apiKey, model, prompt }) {
       },
       body: JSON.stringify({
         model,
-        max_tokens: 1400,
+        max_tokens: 4096,
         messages: [{ role: 'user', content: prompt }]
       })
     });
@@ -498,11 +483,7 @@ async function callProviderJson({ provider, apiKey, model, prompt }) {
 
   const res = await fetch(endpoint, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-      ...extraHeaders
-    },
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}`, ...extraHeaders },
     body: JSON.stringify({
       model,
       temperature: 0.1,
@@ -520,10 +501,7 @@ async function runGeminiTwoStep({ apiKey, model, researchPrompt, location, prima
 
   const searchRes = await fetch(url, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey
-    },
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
     body: JSON.stringify({
       contents: [{ role: 'user', parts: [{ text: researchPrompt }] }],
       tools: [{ google_search: {} }],
@@ -540,26 +518,14 @@ async function runGeminiTwoStep({ apiKey, model, researchPrompt, location, prima
   const researchText = (candidate?.content?.parts || []).map((p) => p.text || '').join('\n').trim();
   const chunks = candidate?.groundingMetadata?.groundingChunks || [];
   const groundingSources = chunks
-    .map((c) => {
-      if (!c.web) return '';
-      const title = c.web.title || 'Kaynak';
-      const uri = c.web.uri || '';
-      return `${title} (${uri})`;
-    })
+    .map((c) => (c.web ? `${c.web.title || 'Kaynak'} (${c.web.uri || ''})` : ''))
     .filter(Boolean);
 
   if (!researchText) {
     throw new Error('Gemini web aramasından metin yanıtı dönmedi.');
   }
 
-  const formatterPrompt = buildFormatterPrompt({
-    researchText,
-    groundingSources,
-    location,
-    primaryTag,
-    searchMode
-  });
-
+  const formatterPrompt = buildFormatterPrompt({ researchText, groundingSources, location, primaryTag, searchMode });
   const jsonText = await callProviderJson({ provider: 'gemini', apiKey, model, prompt: formatterPrompt });
   return { jsonText, groundingChunks: chunks };
 }
@@ -567,10 +533,7 @@ async function runGeminiTwoStep({ apiKey, model, researchPrompt, location, prima
 async function runOpenAITwoStep({ apiKey, model, researchPrompt, location, primaryTag, searchMode }) {
   const searchRes = await fetch('https://api.openai.com/v1/responses', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`
-    },
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
     body: JSON.stringify({
       model,
       tools: [{ type: 'web_search' }],
@@ -594,14 +557,7 @@ async function runOpenAITwoStep({ apiKey, model, researchPrompt, location, prima
     researchText = chunks.join('\n').trim();
   }
 
-  const formatterPrompt = buildFormatterPrompt({
-    researchText,
-    groundingSources: [],
-    location,
-    primaryTag,
-    searchMode
-  });
-
+  const formatterPrompt = buildFormatterPrompt({ researchText, groundingSources: [], location, primaryTag, searchMode });
   const jsonText = await callProviderJson({ provider: 'openai', apiKey, model, prompt: formatterPrompt });
   return { jsonText, groundingChunks: [] };
 }
@@ -749,13 +705,9 @@ function computeLocationScore(candidateLocation = '', requestedLocation = '') {
 
   const candLower = trLower(candidateLocation);
   let score = 0;
-
   reqTokens.forEach((tok, idx) => {
-    if (candLower.includes(tok)) {
-      score += idx === 0 ? 3 : 2;
-    }
+    if (candLower.includes(tok)) score += idx === 0 ? 3 : 2;
   });
-
   return score;
 }
 
@@ -796,17 +748,12 @@ function dedupeCandidates(list = [], excludedList = []) {
     if (k.name) seenNames.add(k.name);
     unique.push(item);
   }
-
   return unique;
 }
 
 function sortByProximity(list = [], requestedLocation = '') {
   return list
-    .map((item, idx) => ({
-      item,
-      idx,
-      locScore: computeLocationScore(item.location, requestedLocation)
-    }))
+    .map((item, idx) => ({ item, idx, locScore: computeLocationScore(item.location, requestedLocation) }))
     .sort((a, b) => (b.locScore - a.locScore) || (a.idx - b.idx))
     .map((entry) => entry.item);
 }
@@ -821,65 +768,27 @@ async function runLiveSearchPass({
   searchMode = 'nearest',
   excludeNames = []
 }) {
-  const researchPrompt = buildResearchPrompt({
-    keywords,
-    location,
-    cleanTags,
-    searchMode,
-    excludeNames
-  });
-
+  const researchPrompt = buildResearchPrompt({ keywords, location, cleanTags, searchMode, excludeNames });
   let jsonText = '';
   let groundingChunks = [];
 
   if (detected.provider === 'gemini') {
-    const out = await runGeminiTwoStep({
-      apiKey: resolvedKey,
-      model: detected.model,
-      researchPrompt,
-      location,
-      primaryTag,
-      searchMode
-    });
+    const out = await runGeminiTwoStep({ apiKey: resolvedKey, model: detected.model, researchPrompt, location, primaryTag, searchMode });
     jsonText = out.jsonText;
     groundingChunks = out.groundingChunks;
   } else if (detected.provider === 'openai') {
-    const out = await runOpenAITwoStep({
-      apiKey: resolvedKey,
-      model: detected.model,
-      researchPrompt,
-      location,
-      primaryTag,
-      searchMode
-    });
+    const out = await runOpenAITwoStep({ apiKey: resolvedKey, model: detected.model, researchPrompt, location, primaryTag, searchMode });
     jsonText = out.jsonText;
     groundingChunks = out.groundingChunks;
   } else {
-    const prompt = buildFormatterPrompt({
-      researchText: researchPrompt,
-      groundingSources: [],
-      location,
-      primaryTag,
-      searchMode
-    });
-    jsonText = await callProviderJson({
-      provider: detected.provider,
-      apiKey: resolvedKey,
-      model: detected.model,
-      prompt
-    });
+    const prompt = buildFormatterPrompt({ researchText: researchPrompt, groundingSources: [], location, primaryTag, searchMode });
+    jsonText = await callProviderJson({ provider: detected.provider, apiKey: resolvedKey, model: detected.model, prompt });
   }
 
   const parsed = parseJsonSafely(jsonText);
-  const baseResults = attachFallbackWebsites(
-    normalizeResults(parsed, location, primaryTag, 8),
-    groundingChunks
-  );
+  const baseResults = attachFallbackWebsites(normalizeResults(parsed, location, primaryTag, 8), groundingChunks);
 
-  // Eksik cep telefonu, sabit hat ve e-posta bilgilerini firmanın web sitesinden paralel tamamla
-  const enrichedSettled = await Promise.allSettled(
-    baseResults.map((item) => enrichCandidateContacts(item))
-  );
+  const enrichedSettled = await Promise.allSettled(baseResults.map((item) => enrichCandidateContacts(item)));
 
   return enrichedSettled
     .map((res, idx) => (res.status === 'fulfilled' ? res.value : baseResults[idx]))
@@ -896,11 +805,7 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
   const cleanTags = normalizeTags(tags);
   const primaryTag = cleanTags[0] || 'Genel';
   const resolvedKey = String(
-    apiKey ||
-    process.env.AI_API_KEY ||
-    process.env.GEMINI_API_KEY ||
-    process.env.OPENAI_API_KEY ||
-    ''
+    apiKey || process.env.AI_API_KEY || process.env.GEMINI_API_KEY || process.env.OPENAI_API_KEY || ''
   ).trim();
 
   const detected = detectProviderFromKey(resolvedKey);
@@ -923,32 +828,15 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
     };
   }
 
-  // 1. BÖLÜM: EN YAKIN 4 SAĞLAYICI (cep telefonu, sabit hat veya e-posta yeterli)
   const nearestRaw = await runLiveSearchPass({
-    detected,
-    resolvedKey,
-    keywords,
-    location,
-    cleanTags,
-    primaryTag,
-    searchMode: 'nearest'
+    detected, resolvedKey, keywords, location, cleanTags, primaryTag, searchMode: 'nearest'
   });
 
-  const validNearestPool = sortByProximity(
-    dedupeCandidates(nearestRaw.filter(hasAnyContact)),
-    location
-  );
+  const validNearestPool = sortByProximity(dedupeCandidates(nearestRaw.filter(hasAnyContact)), location);
+  const nearestResults = validNearestPool.slice(0, 4).map((item) => ({ ...item, group: 'nearest' }));
 
-  const nearestResults = validNearestPool
-    .slice(0, 4)
-    .map((item) => ({ ...item, group: 'nearest' }));
+  let mobilePool = validNearestPool.slice(4).filter((item) => isValidMobilePhone(item.phone));
 
-  // 1. turda artan ve cep telefonu (05xx) olan adayları 2. bölüm havuzuna aktar
-  let mobilePool = validNearestPool
-    .slice(4)
-    .filter((item) => isValidMobilePhone(item.phone));
-
-  // 2. BÖLÜM: MUTLAKA CEP TELEFONU (05XX) OLAN SAĞLAYICILAR (en fazla 4 yeni aday)
   if (mobilePool.length < 4) {
     try {
       const mobilePass = await runLiveSearchPass({
@@ -967,15 +855,11 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
     }
   }
 
-  const mobileResults = sortByProximity(
-    dedupeCandidates(mobilePool, nearestResults),
-    location
-  )
+  const mobileResults = sortByProximity(dedupeCandidates(mobilePool, nearestResults), location)
     .slice(0, 4)
     .map((item) => ({ ...item, group: 'mobile' }));
 
   const combined = [...nearestResults, ...mobileResults];
-
   if (combined.length === 0) {
     throw new Error('İletişim bilgisi doğrulanabilen sağlayıcı bulunamadı. Lütfen anahtar kelimeyi sadeleştirip tekrar deneyin.');
   }
@@ -1078,15 +962,12 @@ function generateMockNewTags(requestText) {
       reason: 'Mevcut etiketlerle eşleşme bulunamadı'
     });
   }
-
   return suggestions.slice(0, 3);
 }
 
 function buildTaggingPrompt({ keywords, location, existingTags }) {
   const existingLines = existingTags.length
-    ? existingTags
-        .map((t) => `- ${t.tag_name} (kelimeler: ${(t.keywords || []).join(', ') || '-'})`)
-        .join('\n')
+    ? existingTags.map((t) => `- ${t.tag_name} (kelimeler: ${(t.keywords || []).join(', ') || '-'})`).join('\n')
     : '(Sistemde henüz kayıtlı etiket yok)';
 
   return [
@@ -1120,32 +1001,17 @@ async function suggestOrMatchTags({ keywords = '', location = '', existingTags =
     .filter((t) => t.tag_name);
 
   if (!cleanText) {
-    return {
-      mode: 'rule',
-      action: 'none',
-      matchedTags: [],
-      suggestedNewTags: []
-    };
+    return { mode: 'rule', action: 'none', matchedTags: [], suggestedNewTags: [] };
   }
 
   const ruleMatches = matchExistingTagsByRules(cleanText, normalizedExisting);
   if (ruleMatches.length > 0) {
-    return {
-      mode: 'rule',
-      action: 'matched_existing',
-      matchedTags: ruleMatches,
-      suggestedNewTags: []
-    };
+    return { mode: 'rule', action: 'matched_existing', matchedTags: ruleMatches, suggestedNewTags: [] };
   }
 
   const resolvedKey = String(
-    apiKey ||
-    process.env.AI_API_KEY ||
-    process.env.GEMINI_API_KEY ||
-    process.env.OPENAI_API_KEY ||
-    ''
+    apiKey || process.env.AI_API_KEY || process.env.GEMINI_API_KEY || process.env.OPENAI_API_KEY || ''
   ).trim();
-
   const detected = detectProviderFromKey(resolvedKey);
 
   if (detected.provider === 'mock') {
@@ -1159,19 +1025,8 @@ async function suggestOrMatchTags({ keywords = '', location = '', existingTags =
     };
   }
 
-  const prompt = buildTaggingPrompt({
-    keywords: cleanText,
-    location,
-    existingTags: normalizedExisting
-  });
-
-  const rawJson = await callProviderJson({
-    provider: detected.provider,
-    apiKey: resolvedKey,
-    model: detected.model,
-    prompt
-  });
-
+  const prompt = buildTaggingPrompt({ keywords: cleanText, location, existingTags: normalizedExisting });
+  const rawJson = await callProviderJson({ provider: detected.provider, apiKey: resolvedKey, model: detected.model, prompt });
   const parsed = parseJsonSafely(rawJson);
 
   const existingMap = new Map(normalizedExisting.map((t) => [trLower(t.tag_name), t.tag_name]));
@@ -1183,15 +1038,8 @@ async function suggestOrMatchTags({ keywords = '', location = '', existingTags =
     const cleanName = String(m || '').replace(/^#/, '').trim();
     if (!cleanName) continue;
     const exact = existingMap.get(trLower(cleanName));
-    if (exact) {
-      validMatched.push(exact);
-    } else {
-      extraNewFromMatched.push({
-        tag_name: cleanName,
-        keywords: [trLower(cleanName)],
-        reason: 'AI önerisi'
-      });
-    }
+    if (exact) validMatched.push(exact);
+    else extraNewFromMatched.push({ tag_name: cleanName, keywords: [trLower(cleanName)], reason: 'AI önerisi' });
   }
 
   const uniqueMatched = Array.from(new Set(validMatched)).slice(0, 3);
@@ -1248,9 +1096,7 @@ async function suggestOrMatchTags({ keywords = '', location = '', existingTags =
 const tableSchemaCache = new Map();
 
 async function getTableSchema(tableName) {
-  if (tableSchemaCache.has(tableName)) {
-    return tableSchemaCache.get(tableName);
-  }
+  if (tableSchemaCache.has(tableName)) return tableSchemaCache.get(tableName);
   const res = await pool.query(
     `SELECT column_name, data_type, udt_name
      FROM information_schema.columns
@@ -1271,12 +1117,8 @@ async function getTableSchema(tableName) {
 function formatArrayForColumn(colMeta, arr) {
   const list = Array.isArray(arr) ? arr : [];
   if (!colMeta) return list;
-  if (colMeta.data_type === 'array' || colMeta.udt_name.startsWith('_')) {
-    return list;
-  }
-  if (colMeta.data_type === 'jsonb' || colMeta.data_type === 'json') {
-    return JSON.stringify(list);
-  }
+  if (colMeta.data_type === 'array' || colMeta.udt_name.startsWith('_')) return list;
+  if (colMeta.data_type === 'jsonb' || colMeta.data_type === 'json') return JSON.stringify(list);
   return list.join(', ');
 }
 
@@ -1309,66 +1151,36 @@ function parseCityDistrict(locationStr) {
   const clean = String(locationStr || '').trim();
   if (!clean) return { city: null, district: null };
   const parts = clean.split(/[,/|-]+/).map((p) => p.trim()).filter(Boolean);
-  if (parts.length >= 2) {
-    return { district: parts[0], city: parts[parts.length - 1] };
-  }
+  if (parts.length >= 2) return { district: parts[0], city: parts[parts.length - 1] };
   return { district: null, city: parts[0] || null };
 }
 
 function extractRequestKeywords(request = {}) {
   const collected = [];
-
   for (const field of [request.keywords, request.ai_keywords]) {
-    if (Array.isArray(field)) {
-      collected.push(...field);
-    } else if (typeof field === 'string' && field.trim()) {
-      collected.push(...field.split(','));
-    }
+    if (Array.isArray(field)) collected.push(...field);
+    else if (typeof field === 'string' && field.trim()) collected.push(...field.split(','));
   }
-
-  if (Array.isArray(request.tags)) {
-    collected.push(...request.tags);
-  }
+  if (Array.isArray(request.tags)) collected.push(...request.tags);
 
   const rawText = String(request.raw_text || '').trim();
   if (rawText) {
     const tokens = trLower(rawText)
       .split(/[^a-zçğıöşü0-9]+/i)
-      .filter((w) => {
-        if (w.length < 3) return false;
-        if (/^\d+$/.test(w)) return false;
-        if (TR_STOP_WORDS.has(w) || EXTRA_STOP_WORDS.has(w)) return false;
-        return true;
-      });
+      .filter((w) => w.length >= 3 && !/^\d+$/.test(w) && !TR_STOP_WORDS.has(w) && !EXTRA_STOP_WORDS.has(w));
     collected.push(...tokens);
   }
-
   return cleanStringArray(collected).slice(0, 50);
 }
 
 async function sendSmsAdapter({ to, message, requestId, providerName }) {
-  // TODO: Gerçek SMS sağlayıcısı (Netgsm / İleti Merkezi / Twilio) ileride burada bağlanacak
   console.log(`[SIMULATED SMS] -> ${to} (${providerName}) [REQ-${requestId || '-'}]: ${message}`);
-  return {
-    channel: 'SMS',
-    status: 'SIMULATED_SENT',
-    to,
-    message,
-    sentAt: new Date().toISOString()
-  };
+  return { channel: 'SMS', status: 'SIMULATED_SENT', to, message, sentAt: new Date().toISOString() };
 }
 
 async function sendEmailAdapter({ to, subject, message, requestId, providerName }) {
-  // TODO: Gerçek E-posta sağlayıcısı (SMTP / Resend / SendGrid) ileride burada bağlanacak
   console.log(`[SIMULATED EMAIL] -> ${to} (${providerName}) [REQ-${requestId || '-'}] | Konu: ${subject}`);
-  return {
-    channel: 'EMAIL',
-    status: 'SIMULATED_SENT',
-    to,
-    subject,
-    message,
-    sentAt: new Date().toISOString()
-  };
+  return { channel: 'EMAIL', status: 'SIMULATED_SENT', to, subject, message, sentAt: new Date().toISOString() };
 }
 
 async function logNotificationToDb({ requestId, recipient, body, status }) {
@@ -1385,12 +1197,8 @@ async function logNotificationToDb({ requestId, recipient, body, status }) {
 
     const keys = Object.keys(record);
     if (keys.length === 0) return;
-
     const placeholders = keys.map((_, idx) => `$${idx + 1}`).join(', ');
-    await pool.query(
-      `INSERT INTO notifications (${keys.join(', ')}) VALUES (${placeholders})`,
-      keys.map((k) => record[k])
-    );
+    await pool.query(`INSERT INTO notifications (${keys.join(', ')}) VALUES (${placeholders})`, keys.map((k) => record[k]));
   } catch (err) {
     console.warn('[AGENT OUTREACH] notifications log yazma uyarısı:', err.message);
   }
@@ -1398,9 +1206,7 @@ async function logNotificationToDb({ requestId, recipient, body, status }) {
 
 async function saveOrUpdateProvider({ candidate, request }) {
   const schema = await getTableSchema('service_providers');
-  if (schema.size === 0) {
-    throw new Error('service_providers tablosu bulunamadı.');
-  }
+  if (schema.size === 0) throw new Error('service_providers tablosu bulunamadı.');
 
   const name = String(candidate.name || 'AI Önerilen Sağlayıcı').trim();
   const mobilePhone = normalizePhone10(candidate.phone);
@@ -1440,17 +1246,11 @@ async function saveOrUpdateProvider({ candidate, request }) {
     existing = r.rows[0] || null;
   }
   if (!existing && validEmail && schema.has('email')) {
-    const r = await pool.query(
-      'SELECT * FROM service_providers WHERE LOWER(email) = LOWER($1) LIMIT 1',
-      [validEmail]
-    );
+    const r = await pool.query('SELECT * FROM service_providers WHERE LOWER(email) = LOWER($1) LIMIT 1', [validEmail]);
     existing = r.rows[0] || null;
   }
   if (!existing) {
-    const r = await pool.query(
-      'SELECT * FROM service_providers WHERE LOWER(name) = LOWER($1) LIMIT 1',
-      [name]
-    );
+    const r = await pool.query('SELECT * FROM service_providers WHERE LOWER(name) = LOWER($1) LIMIT 1', [name]);
     existing = r.rows[0] || null;
   }
 
@@ -1499,17 +1299,13 @@ async function saveOrUpdateProvider({ candidate, request }) {
         `UPDATE service_providers SET ${updates.join(', ')} WHERE id = $${values.length} RETURNING *`,
         values
       );
-      console.log(`[AGENT OUTREACH] Mevcut sağlayıcı güncellendi: #${updRes.rows[0].id} (${updRes.rows[0].name})`);
       return { provider: updRes.rows[0], providerStatus: 'UPDATED' };
     }
     return { provider: existing, providerStatus: 'EXISTING' };
   }
 
   const phoneToStore = primaryPhone || `EPOSTA-${Date.now().toString().slice(-6)}`;
-  const record = {
-    name,
-    phone: phoneToStore
-  };
+  const record = { name, phone: phoneToStore };
 
   if (schema.has('email')) record.email = validEmail;
   if (schema.has('service_keywords')) {
@@ -1524,9 +1320,7 @@ async function saveOrUpdateProvider({ candidate, request }) {
     record.communication_channels = formatArrayForColumn(schema.get('communication_channels'), finalChannels);
   }
   if (schema.has('priority_score')) record.priority_score = 100;
-  if (schema.has('tags')) {
-    record.tags = formatArrayForColumn(schema.get('tags'), mergedTags);
-  }
+  if (schema.has('tags')) record.tags = formatArrayForColumn(schema.get('tags'), mergedTags);
   if (schema.has('source')) record.source = 'AI_AGENT';
   if (schema.has('address')) record.address = location || null;
   if (schema.has('city') && city) record.city = city;
@@ -1547,8 +1341,6 @@ async function saveOrUpdateProvider({ candidate, request }) {
     `INSERT INTO service_providers (${keys.join(', ')}) VALUES (${placeholders}) RETURNING *`,
     keys.map((k) => record[k])
   );
-
-  console.log(`[AGENT OUTREACH] Yeni sağlayıcı kaydedildi: #${insRes.rows[0].id} (${insRes.rows[0].name} - ${insRes.rows[0].phone})`);
   return { provider: insRes.rows[0], providerStatus: 'CREATED' };
 }
 
@@ -1599,12 +1391,7 @@ async function saveProviderAndSendOutreach({ candidate = {}, request = {}, chann
 
   if (wantSms) {
     if (mobilePhone) {
-      const smsRes = await sendSmsAdapter({
-        to: mobilePhone,
-        message: finalMessage,
-        requestId: reqId,
-        providerName: name
-      });
+      const smsRes = await sendSmsAdapter({ to: mobilePhone, message: finalMessage, requestId: reqId, providerName: name });
       dispatches.push(smsRes);
       await logNotificationToDb({
         requestId: reqId,
@@ -1620,13 +1407,7 @@ async function saveProviderAndSendOutreach({ candidate = {}, request = {}, chann
   if (wantEmail) {
     if (validEmail) {
       const subject = `Mobool Yeni Hizmet Talebi (#REQ-${reqId}) - ${reqLoc}`;
-      const emailRes = await sendEmailAdapter({
-        to: validEmail,
-        subject,
-        message: finalMessage,
-        requestId: reqId,
-        providerName: name
-      });
+      const emailRes = await sendEmailAdapter({ to: validEmail, subject, message: finalMessage, requestId: reqId, providerName: name });
       dispatches.push(emailRes);
       await logNotificationToDb({
         requestId: reqId,
@@ -1639,13 +1420,7 @@ async function saveProviderAndSendOutreach({ candidate = {}, request = {}, chann
     }
   }
 
-  return {
-    success: true,
-    provider,
-    providerStatus,
-    dispatches,
-    warnings
-  };
+  return { success: true, provider, providerStatus, dispatches, warnings };
 }
 
 // =====================================================================
@@ -1769,9 +1544,7 @@ async function updateProviderProfile(id, payload = {}) {
 
   const rawKeywords = payload.serviceKeywords ?? payload.service_keywords;
   if (rawKeywords !== undefined) {
-    const kwList = Array.isArray(rawKeywords)
-      ? rawKeywords
-      : String(rawKeywords || '').split(',');
+    const kwList = Array.isArray(rawKeywords) ? rawKeywords : String(rawKeywords || '').split(',');
     const cleanKws = cleanStringArray(kwList).slice(0, 50);
     if (cleanKws.length === 0) {
       const err = new Error('En az 1 adet hizmet anahtar kelimesi girilmelidir.');
@@ -1783,9 +1556,7 @@ async function updateProviderProfile(id, payload = {}) {
 
   if (payload.tags !== undefined) {
     const tagList = Array.isArray(payload.tags) ? payload.tags : String(payload.tags || '').split(',');
-    const cleanTags = Array.from(
-      new Set(tagList.map((t) => String(t || '').replace(/^#/, '').trim()).filter(Boolean))
-    );
+    const cleanTags = Array.from(new Set(tagList.map((t) => String(t || '').replace(/^#/, '').trim()).filter(Boolean)));
     pushUpdate('tags', formatArrayForColumn(schema.get('tags'), cleanTags));
   }
 
@@ -1805,16 +1576,13 @@ async function updateProviderProfile(id, payload = {}) {
     }
   }
 
-  if (updates.length === 0) {
-    return formatProviderProfileRow(existing);
-  }
+  if (updates.length === 0) return formatProviderProfileRow(existing);
 
   values.push(providerId);
   const updRes = await pool.query(
     `UPDATE service_providers SET ${updates.join(', ')} WHERE id = $${values.length} RETURNING *`,
     values
   );
-
   return formatProviderProfileRow(updRes.rows[0]);
 }
 
