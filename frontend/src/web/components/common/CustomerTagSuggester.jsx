@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
 import { Sparkles, Tag, Check, Plus, Loader2 } from 'lucide-react';
-import { useAuth } from '../../../core/context/AuthContext';
+import { useAuth } from '../../core/context/AuthContext';
 
 export default function CustomerTagSuggester({
   rawText = '',
