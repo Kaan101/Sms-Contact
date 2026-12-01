@@ -324,7 +324,6 @@ async function enrichCandidateContacts(item) {
 // =====================================================================
 // WOZ SAĞLAYICI ARAMA (EN YAKIN 4 + CEP TELEFONLU 4)
 // =====================================================================
-
 function buildResearchPrompt({ keywords, location, cleanTags, searchMode = 'nearest', excludeNames = [] }) {
   const tagText = cleanTags.length ? cleanTags.join(', ') : '';
   const locText = location.trim() || 'İstanbul, Türkiye';
@@ -333,15 +332,23 @@ function buildResearchPrompt({ keywords, location, cleanTags, searchMode = 'near
     ? `- Şu firmaları zaten listeledik, bunların DIŞINDA yeni işletmeler bul: ${excludeNames.join(', ')}`
     : '';
 
+  const roleTranslationRule = [
+    '- ÖNCE MESLEK / İŞLETME TÜRÜNÜ BELİRLE: Müşterinin yazdığı ifade bir ihtiyaçtır; arama yaparken ihtiyacı kelimesi kelimesine değil, o hizmeti veren GERÇEK İŞLETME / MESLEK TÜRÜNÜ ara.',
+    '  * Örnek: "Kiralık Ev / Kiralık Daire / Satılık Arsa" -> o bölgedeki gerçek Emlak Ofisleri, Gayrimenkul Danışmanlık firmaları (Remax, Coldwell Banker ofisleri veya yerel emlakçılar).',
+    '  * Örnek: "Kombi su akıtıyor" -> Kombi Teknik Servisi; "Musluk tamiri" -> Su Tesisatçısı; "Diş ağrısı" -> Diş Kliniği.',
+    '- İLAN / PAZARYERİ PORTALLARINI ASLA LİSTELEME: sahibinden.com, hepsiemlak.com, emlakjet.com, zingat.com, armut.com, sikayetvar.com gibi aracı siteleri kesinlikle firma olarak önerme; sadece doğrudan ulaşılabilen gerçek yerel işletme/ofis/ustaları getir.'
+  ].join('\n');
+
   if (searchMode === 'mobile') {
     return [
-      'Türkiye hizmet piyasası için Google/web araması yaparak gerçek hizmet sağlayıcılar ve DOĞRUDAN CEP TELEFONU (GSM) BİLGİLERİNİ bul.',
+      'Türkiye hizmet piyasası için Google/web araması yaparak müşterinin ihtiyacını karşılayacak GERÇEK İŞLETME/OFİS/USTALARI ve DOĞRUDAN CEP TELEFONU (GSM) BİLGİLERİNİ bul.',
       `Hedef Lokasyon: ${locText}`,
-      `Müşteri Talebi / Anahtar Kelimeler: ${kwText}`,
-      tagText ? `Hizmet Etiketleri: ${tagText}` : '',
+      `Müşteri İhtiyacı / Talep: ${kwText}`,
+      tagText ? `Etiketler: ${tagText}` : '',
       '',
       'Kesin Kurallar:',
-      `- "${locText}" lokasyonuna en yakın olacak şekilde (gerekirse komşu ilçeler, aynı il veya yakın iller dahil) lokasyon sınırına takılmadan bu işi yapan 6 ila 8 adet gerçek işletme/usta bul.`,
+      roleTranslationRule,
+      `- "${locText}" lokasyonuna en yakın olacak şekilde (gerekirse komşu semt/ilçeler veya aynı il dahil) bu hizmeti veren 6 ila 8 adet gerçek işletme/ofis/usta bul.`,
       '- ZORUNLU KRİTER: SADECE gerçek Türkiye CEP TELEFONU / GSM / WhatsApp numarası (05xx veya +90 5xx) bulunan işletmeleri listele.',
       '- Cep telefonu olan işletmenin ayrıca normal/sabit telefonu (02xx, 03xx, 04xx, 0850, 444), e-posta adresi ve resmi web sitesi varsa bunları da mutlaka çıkar.',
       excludeLine,
@@ -351,13 +358,14 @@ function buildResearchPrompt({ keywords, location, cleanTags, searchMode = 'near
   }
 
   return [
-    'Türkiye hizmet piyasası için Google/web araması yaparak hedef lokasyona EN YAKIN gerçek hizmet sağlayıcıları bul.',
+    'Türkiye hizmet piyasası için Google/web araması yaparak müşterinin ihtiyacını karşılayacak, hedef lokasyona EN YAKIN gerçek işletme/ofis/ustaları bul.',
     `Hedef Lokasyon: ${locText}`,
-    `Müşteri Talebi / Anahtar Kelimeler: ${kwText}`,
-    tagText ? `Hizmet Etiketleri: ${tagText}` : '',
+    `Müşteri İhtiyacı / Talep: ${kwText}`,
+    tagText ? `Etiketler: ${tagText}` : '',
     '',
     'Kesin Kurallar:',
-    `- ÖNCELİKLE tam olarak "${locText}" içinde (yetmezse hemen komşu semt/ilçelerde) bu işi fiilen yapan EN YAKIN 6 ila 8 adet gerçek ve aktif işletme/usta bul.`,
+    roleTranslationRule,
+    `- ÖNCELİKLE tam olarak "${locText}" içinde (yetmezse hemen komşu semt/ilçelerde) bu hizmeti fiilen veren EN YAKIN 6 ila 8 adet gerçek ve aktif işletme/ofis/usta bul.`,
     '- Her işletmenin en az bir gerçek iletişim bilgisi olmalı: cep telefonu (05xx), normal/sabit telefon (02xx, 03xx, 04xx, 0850, 444) VEYA e-posta adresi yeterlidir.',
     '- Her işletme için mevcut olan TÜM iletişim bilgilerini topla: Cep telefonu (varsa), normal/sabit telefon (varsa), e-posta adresi (varsa) ve resmi web sitesi URL (varsa).',
     '- Bulamadığın hiçbir bilgiyi uydurma, sadece boş bırak.',
@@ -764,6 +772,21 @@ function sortByProximity(list = [], requestedLocation = '') {
     .map((entry) => entry.item);
 }
 
+const PORTAL_DOMAIN_BLACKLIST = [
+  'sahibinden.com', 'hepsiemlak.com', 'emlakjet.com', 'zingat.com',
+  'armut.com', 'sikayetvar.com', 'wikipedia.org', 'trendyol.com',
+  'hepsiburada.com', 'n11.com'
+];
+
+function isAggregatorPortal(item = {}) {
+  const urlAndSource = trLower(`${item.website || ''} ${item.source || ''}`);
+  const nameLower = trLower(item.name || '');
+  return PORTAL_DOMAIN_BLACKLIST.some((domain) => {
+    const brand = domain.split('.')[0];
+    return urlAndSource.includes(domain) || nameLower === brand || nameLower.includes(domain);
+  });
+}
+
 async function runLiveSearchPass({
   detected,
   resolvedKey,
@@ -797,6 +820,7 @@ async function runLiveSearchPass({
 
   return enrichedSettled
     .map((res, idx) => (res.status === 'fulfilled' ? res.value : baseResults[idx]))
+    .filter((item) => !isAggregatorPortal(item))
     .map((item) => ({
       ...item,
       phone: formatMobilePhone(item.phone),
@@ -815,21 +839,8 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
 
   console.log(`[AGENT SEARCH] provider=${detected.provider} loc="${location}" tags=[${cleanTags.join(',')}] kw="${String(keywords).slice(0, 50)}"`);
 
-  if (detected.provider === 'mock') {
-    const { nearestResults, mobileResults } = await searchMockProviders({ keywords, location, cleanTags });
-    const combined = [...nearestResults, ...mobileResults];
-    return {
-      mode: 'mock',
-      provider: detected.provider,
-      providerLabel: detected.label,
-      model: detected.model,
-      count: combined.length,
-      nearestCount: nearestResults.length,
-      mobileCount: mobileResults.length,
-      nearestResults,
-      mobileResults,
-      results: combined
-    };
+if (detected.provider === 'mock') {
+    throw new Error('WOZ canlı araması için Admin → Ayarlar sekmesinden geçerli bir API anahtarı (Gemini AIza... veya OpenAI sk-proj-...) girip kaydedin.');
   }
 
   const nearestRaw = await runLiveSearchPass({
