@@ -1,7 +1,7 @@
 // backend/services/agentSearchService.js
 const { pool } = require('../config/db');
 
-// Railway ENV üzerinden API key okuma tamamen pasif; yalnızca Admin ekranından gönderilen key kullanılır.
+// Railway ENV üzerinden API key okuma pasif; yalnızca Admin ekranından girilen anahtar kullanılır.
 const ALLOW_RAILWAY_ENV_AI_KEY = false;
 
 function trLower(str) {
@@ -31,7 +31,6 @@ function resolveAdminApiKey(explicitKey = '') {
       ''
     ).trim();
   }
-
   return '';
 }
 
@@ -59,321 +58,29 @@ function detectProviderFromKey(rawKey = '') {
 }
 
 // =====================================================================
-// GSM (05XX) + SABİT HAT + E-POSTA DOĞRULAMA & HIZLI WEB KAZIMA
+// HAFİF FORMATLAMA (KISA HATLAR: 153, 112, 444 VE GSM DAHİL KORUNUR)
 // =====================================================================
 
-const EMAIL_BLACKLIST = [
-  'example.com', 'sentry.io', 'wixpress.com', 'schema.org', 'w3.org',
-  'googleapis.com', 'googleusercontent.com', 'cloudflare.com', 'wordpress.org',
-  'noreply', 'no-reply', 'donotreply', 'mailer-daemon', 'yourname@', 'email@'
-];
-
-const PORTAL_DOMAIN_BLACKLIST = [
-  'sahibinden.com', 'hepsiemlak.com', 'emlakjet.com', 'zingat.com',
-  'armut.com', 'sikayetvar.com', 'wikipedia.org', 'trendyol.com',
-  'hepsiburada.com', 'n11.com'
-];
-
-function extractTurkishMobileDigits(raw) {
+function cleanContactText(raw) {
   const str = String(raw || '').trim();
-  if (!str || /doğrulan|belirtilmedi|bulunamadı|yok|unknown/i.test(str)) return '';
-  let digits = str.replace(/\D/g, '');
-
-  if (digits.startsWith('0090') && digits.length === 14) digits = digits.slice(4);
-  else if (digits.startsWith('90') && digits.length === 12) digits = digits.slice(2);
-  else if (digits.startsWith('0') && digits.length === 11) digits = digits.slice(1);
-
-  if (!/^5\d{9}$/.test(digits)) return '';
-  if (/^(\d)\1{6,}$/.test(digits) || /000000/.test(digits)) return '';
-  return digits;
-}
-
-function isValidMobilePhone(raw) {
-  return Boolean(extractTurkishMobileDigits(raw));
-}
-
-function formatMobilePhone(raw) {
-  const digits = extractTurkishMobileDigits(raw);
-  if (!digits) return '';
-  return `0${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 8)} ${digits.slice(8, 10)}`;
-}
-
-function formatLandlinePhone(raw) {
-  const str = String(raw || '').trim();
-  if (!str || /doğrulan|belirtilmedi|bulunamadı|yok|unknown/i.test(str)) return '';
-  let digits = str.replace(/\D/g, '');
-
-  if (digits.startsWith('0090') && digits.length === 14) digits = digits.slice(4);
-  else if (digits.startsWith('90') && digits.length === 12) digits = digits.slice(2);
-  else if (digits.startsWith('0') && digits.length === 11) digits = digits.slice(1);
-
-  if (/^(\d)\1{6,}$/.test(digits) || /000000/.test(digits)) return '';
-
-  if (/^444\d{4}$/.test(digits)) {
-    return `444 ${digits.slice(3, 4)} ${digits.slice(4, 7)}`;
+  if (!str || /^(yok|bilinmiyor|belirtilmedi|bulunamadı|unknown|none|n\/a|-|webden doğrulanmalı)$/i.test(str)) {
+    return '';
   }
-  if (/^[2348]\d{9}$/.test(digits)) {
-    return `0${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 8)} ${digits.slice(8, 10)}`;
-  }
-  return '';
+  return str;
 }
 
-function isValidScrapedEmail(raw) {
-  const str = String(raw || '').trim().toLowerCase();
-  if (!str || /doğrulan|belirtilmedi|bulunamadı|yok|unknown/i.test(str)) return false;
-  if (!/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/.test(str)) return false;
-  if (/\.(png|jpg|jpeg|gif|svg|webp|css|js|ico|woff2?)$/i.test(str)) return false;
-  return !EMAIL_BLACKLIST.some((bad) => str.includes(bad));
-}
-
-function cleanOptionalEmail(raw) {
-  const str = String(raw || '').trim().toLowerCase();
-  return isValidScrapedEmail(str) ? str : '';
+function cleanEmailText(raw) {
+  const str = cleanContactText(raw).toLowerCase();
+  if (!str || !/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/.test(str)) return '';
+  return str;
 }
 
 function normalizeWebsiteUrl(raw) {
-  const str = String(raw || '').trim();
-  if (!str || /doğrulan|belirtilmedi|bulunamadı|yok/i.test(str)) return '';
+  const str = cleanContactText(raw);
+  if (!str) return '';
   if (/^https?:\/\//i.test(str)) return str;
   if (/^[a-z0-9.-]+\.[a-z]{2,}/i.test(str)) return `https://${str}`;
   return '';
-}
-
-function hasAnyContact(item) {
-  return Boolean(
-    isValidMobilePhone(item?.phone) ||
-    formatLandlinePhone(item?.landline) ||
-    cleanOptionalEmail(item?.email)
-  );
-}
-
-function isAggregatorPortal(item = {}) {
-  const urlAndSource = trLower(`${item.website || ''} ${item.source || ''}`);
-  const nameLower = trLower(item.name || '');
-  return PORTAL_DOMAIN_BLACKLIST.some((domain) => {
-    const brand = domain.split('.')[0];
-    return urlAndSource.includes(domain) || nameLower === brand || nameLower.includes(domain);
-  });
-}
-
-function extractContactsFromHtml(html) {
-  const result = { phone: '', landline: '', email: '' };
-  if (!html) return result;
-
-  const mailtoMatches = [...html.matchAll(/mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/gi)];
-  for (const m of mailtoMatches) {
-    const candidate = decodeURIComponent(m[1] || '').trim().toLowerCase();
-    if (isValidScrapedEmail(candidate)) {
-      result.email = candidate;
-      break;
-    }
-  }
-
-  if (!result.email) {
-    const textOnly = html.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ');
-    const emailMatches = [...textOnly.matchAll(/\b([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b/g)];
-    for (const m of emailMatches) {
-      const candidate = (m[1] || '').trim().toLowerCase();
-      if (isValidScrapedEmail(candidate)) {
-        result.email = candidate;
-        break;
-      }
-    }
-  }
-
-  const waMatches = [
-    ...html.matchAll(/(?:wa\.me\/|whatsapp\.com\/send\?[^"']*?phone=)(\+?[\d\s()-]{10,16})/gi)
-  ];
-  for (const m of waMatches) {
-    const formatted = formatMobilePhone(m[1]);
-    if (formatted) {
-      result.phone = formatted;
-      break;
-    }
-  }
-
-  const telMatches = [...html.matchAll(/href=["']tel:([^"']+)["']/gi)];
-  for (const m of telMatches) {
-    const candidate = decodeURIComponent(m[1] || '').replace(/[^\d+\s()-]/g, '').trim();
-    if (!result.phone) {
-      const mob = formatMobilePhone(candidate);
-      if (mob) result.phone = mob;
-    }
-    if (!result.landline) {
-      const fix = formatLandlinePhone(candidate);
-      if (fix) result.landline = fix;
-    }
-    if (result.phone && result.landline) break;
-  }
-
-  if (!result.phone || !result.landline) {
-    const plainText = html
-      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-      .replace(/<[^>]+>/g, ' ');
-
-    if (!result.phone) {
-      const gsmMatches = [
-        ...plainText.matchAll(/(?:\+90|0090|0)?\s*\(?\s*5\d{2}\s*\)?[\s.-]*\d{3}[\s.-]*\d{2}[\s.-]*\d{2}/g)
-      ];
-      for (const m of gsmMatches) {
-        const formatted = formatMobilePhone(m[0]);
-        if (formatted) {
-          result.phone = formatted;
-          break;
-        }
-      }
-    }
-
-    if (!result.landline) {
-      const landlinePatterns = [
-        /(?:\+90|0090|0)\s*\(?\s*[2348]\d{2}\s*\)?[\s.-]*\d{3}[\s.-]*\d{2}[\s.-]*\d{2}/g,
-        /\b444[\s.-]*\d[\s.-]*\d{3}\b/g
-      ];
-      for (const pattern of landlinePatterns) {
-        const matches = [...plainText.matchAll(pattern)];
-        for (const m of matches) {
-          const formatted = formatLandlinePhone(m[0]);
-          if (formatted) {
-            result.landline = formatted;
-            break;
-          }
-        }
-        if (result.landline) break;
-      }
-    }
-  }
-
-  return result;
-}
-
-async function fetchHtmlWithTimeout(url, timeoutMs = 1500) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      method: 'GET',
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; MoboolBot/1.0; +https://www.mobool.com)',
-        Accept: 'text/html,application/xhtml+xml'
-      }
-    });
-    if (!res.ok) return '';
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('text/html') && !contentType.includes('text/plain')) return '';
-    const text = await res.text();
-    return text.slice(0, 150000);
-  } catch {
-    return '';
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function enrichCandidateContactsFast(item) {
-  const validMobile = formatMobilePhone(item.phone);
-  const validLandline = formatLandlinePhone(item.landline) || (!validMobile ? formatLandlinePhone(item.phone) : '');
-  const validEmail = cleanOptionalEmail(item.email);
-  const website = normalizeWebsiteUrl(item.website || item.source);
-
-  // Cep telefonu ve e-posta zaten varsa web sitesine hiç gitme
-  if (!website || (validMobile && validEmail)) {
-    return {
-      ...item,
-      phone: validMobile,
-      landline: validLandline,
-      email: validEmail,
-      website: website || item.website || ''
-    };
-  }
-
-  let phone = validMobile;
-  let landline = validLandline;
-  let email = validEmail;
-
-  const homeHtml = await fetchHtmlWithTimeout(website, 1500);
-  if (homeHtml) {
-    const homeContacts = extractContactsFromHtml(homeHtml);
-    if (!phone && homeContacts.phone) phone = homeContacts.phone;
-    if (!landline && homeContacts.landline) landline = homeContacts.landline;
-    if (!email && homeContacts.email) email = homeContacts.email;
-  }
-
-  return {
-    ...item,
-    phone: formatMobilePhone(phone),
-    landline: formatLandlinePhone(landline),
-    email: cleanOptionalEmail(email),
-    website
-  };
-}
-
-// Tüm adayların web kazıması toplamda en fazla 2.2 saniye sürer; yavaş siteler aramayı kilitlemez
-async function enrichCandidatesWithBudget(candidates, totalBudgetMs = 2200) {
-  const results = candidates.map((item) => ({ ...item }));
-
-  const tasks = candidates.map((item, idx) =>
-    enrichCandidateContactsFast(item)
-      .then((enriched) => {
-        results[idx] = enriched;
-      })
-      .catch(() => {})
-  );
-
-  await Promise.race([
-    Promise.allSettled(tasks),
-    new Promise((resolve) => setTimeout(resolve, totalBudgetMs))
-  ]);
-
-  return results;
-}
-
-// =====================================================================
-// TEK TURLU HIZLI WOZ ARAMA (MESLEK DÖNÜŞÜMÜ + EN YAKIN 4 + CEP TELEFONLU 4)
-// =====================================================================
-
-function buildSinglePassPrompt({ keywords, location, cleanTags }) {
-  const tagText = cleanTags.length ? cleanTags.join(', ') : '';
-  const locText = location.trim() || 'İstanbul, Türkiye';
-  const kwText = keywords.trim() || tagText || 'Teknik servis';
-  const primaryTag = cleanTags[0] || 'Genel';
-
-  return [
-    'Türkiye hizmet piyasası için web araması yaparak müşterinin ihtiyacını karşılayan 8 ila 10 adet GERÇEK yerel işletme/ofis/usta bul.',
-    `Hedef Lokasyon: ${locText}`,
-    `Müşteri Talebi: ${kwText}`,
-    tagText ? `Etiketler: ${tagText}` : '',
-    '',
-    'KURALLAR:',
-    '1) İHTİYAÇ -> MESLEK DÖNÜŞÜMÜ: Müşterinin yazdığı ifadeyi kelime kelime değil, o hizmeti veren GERÇEK İŞLETME TÜRÜNÜ ara (ör. "Kiralık Ev / Daire" -> o bölgedeki Emlak Ofisleri / Gayrimenkul Danışmanları; "Musluk akıtıyor" -> Su Tesisatçısı; "Kombi arıza" -> Kombi Servisi).',
-    '2) PORTAL YASAĞI: sahibinden.com, hepsiemlak.com, emlakjet.com, zingat.com, armut.com, sikayetvar.com gibi aracı ilan portallarını ASLA ekleme.',
-    '3) İLETİŞİM DAĞILIMI: Listede hedef lokasyona EN YAKIN işletmeler (cep, sabit hat veya e-posta bulunan) ve en az 5 adet doğrudan Türkiye CEP TELEFONU (05xx / +90 5xx) olan işletme yer alsın.',
-    '4) Her işletmede varsa cep telefonu ("phone"), sabit/normal telefon ("landline"), e-posta ("email") ve resmi web sitesi ("website") alanlarını doldur. Bulamadığın alanı uydurma, "" bırak.',
-    '5) Yakından uzağa sırala. SADECE geçerli JSON döndür, ek açıklama yazma.',
-    '',
-    `Varsayılan Etiket: ${primaryTag}`,
-    'JSON Şeması:',
-    '{"results":[{"name":"Firma Adı","phone":"05xx xxx xx xx veya boş string","landline":"02xx xxx xx xx veya boş string","email":"info@... veya boş string","website":"https://... veya boş string","location":"Semt/İlçe, İl","matchedTag":"İlgili Meslek/Etiket","source":"Kaynak site","reason":"Kısa uygunluk notu"}]}'
-  ].filter(Boolean).join('\n');
-}
-
-function buildFormatterPrompt({ researchText, groundingSources, location, primaryTag }) {
-  const sourcesBlock = groundingSources.length
-    ? `\nDoğrulanmış Web Kaynakları:\n${groundingSources.slice(0, 10).join('\n')}`
-    : '';
-
-  return [
-    'Aşağıdaki araştırma metninden en fazla 10 adet gerçek yerel işletmeyi hedef lokasyona yakından uzağa sıralı JSON olarak çıkar.',
-    'İlan portallarını (sahibinden, hepsiemlak, emlakjet, armut) alma. Bulunmayan alanlar için "" yaz.',
-    'Şema: {"results":[{"name":"Firma Adı","phone":"05xx... veya boş","landline":"02xx... veya boş","email":"... veya boş","website":"https://... veya boş","location":"İlçe, İl","matchedTag":"Etiket","source":"Kaynak","reason":"Kısa not"}]}',
-    `Hedef Lokasyon: ${location || 'Belirtilen Bölge'}`,
-    `Varsayılan Etiket: ${primaryTag || 'Genel'}`,
-    '',
-    researchText.slice(0, 6000),
-    sourcesBlock
-  ].join('\n');
 }
 
 function parseJsonSafely(rawText) {
@@ -395,27 +102,42 @@ function parseJsonSafely(rawText) {
   return JSON.parse(cleaned);
 }
 
-function normalizeResults(parsed, fallbackLocation, fallbackTag, maxItems = 10) {
-  const list = Array.isArray(parsed) ? parsed : parsed?.results;
-  if (!Array.isArray(list) || list.length === 0) return [];
+// =====================================================================
+// HIZLI TEK ÇAĞRI WOZ ARAMASI (KAMU/BELEDİYE + ÖZEL SEKTÖR -> İLK 5)
+// =====================================================================
 
-  return list.slice(0, maxItems).map((item, idx) => {
-    const rawPhone = String(item?.phone || '').trim();
-    const validMobile = formatMobilePhone(rawPhone);
-    const validLandline = formatLandlinePhone(item?.landline || '') || (!validMobile ? formatLandlinePhone(rawPhone) : '');
+function buildDirectTop5Prompt({ keywords, location, cleanTags }) {
+  const locText = location.trim() || 'İstanbul, Türkiye';
+  const kwText = keywords.trim() || cleanTags.join(', ') || 'Genel talep';
+  const tagLine = cleanTags.length ? `Mevcut Etiketler: ${cleanTags.join(', ')}` : '';
 
-    return {
-      name: String(item?.name || `Önerilen Firma ${idx + 1}`).trim(),
-      phone: validMobile,
-      landline: validLandline,
-      email: cleanOptionalEmail(item?.email || ''),
-      website: normalizeWebsiteUrl(item?.website || ''),
-      location: String(item?.location || fallbackLocation || 'Belirtilen Bölge').trim(),
-      matchedTag: String(item?.matchedTag || fallbackTag || 'Genel').trim(),
-      source: String(item?.source || 'Web Arama').trim(),
-      reason: String(item?.reason || 'Talep ve yakınlık eşleşmesi').trim()
-    };
-  });
+  return [
+    'Sen Türkiye için akıllı talep ve bildirim yönlendirme asistanısın.',
+    `Lokasyon: ${locText}`,
+    `Açık Talep / Bildirim: "${kwText}"`,
+    tagLine,
+    '',
+    'GÖREVİN:',
+    '1) Önce bu talebin/bildirimin kimin sorumluluğunda olduğunu belirle (Kamu/Belediye mi, Özel Sektör mü, yoksa ikisi birden mi?) ve doğru kategoriyi + etiketi çıkar.',
+    '   - KAMU / BELEDİYE ÖRNEKLERİ: "Tabela düşmüş", "Trafik levhası devrilmiş", "Sokak lambası yanmıyor", "Kaldırım bozuk", "Çöp toplanmıyor", "Su patladı" gibi kamusal bildirimlerde mutlaka o lokasyonun İLÇE BELEDİYESİ (ve ilgili birimi: Zabıta / Fen İşleri / Çözüm Merkezi), BÜYÜKŞEHİR BELEDİYESİ (örn. İBB Beyaz Masa / Alo 153), gerekiyorsa Karayolları / Emniyet gibi yetkili kamu kurumlarını listele. İşyeri/reklam tabelası gibi özel sektör de ilgileniyorsa özel sağlayıcı ekle.',
+    '   - ÖZEL SEKTÖR ÖRNEKLERİ: "Kiralık daire / ev" -> Emlak etiketi koy ve o bölgedeki gerçek Emlak Ofislerini listele; "Kombi su akıtıyor" -> Kombi Servisi; "Musluk tamiri" -> Su Tesisatçısı. İlan portalları (sahibinden, hepsiemlak, armut vb.) yerine doğrudan muhatap kurum/işletmeleri getir.',
+    '   - ACİL TEHLİKE KONTROLÜ: Bildirim can veya mal güvenliğini tehdit ediyorsa (düşmüş/sarkan tabela, elektrik kaçağı, gaz kokusu, yangın, yol çökmesi vb.) "isEmergency": true yap ve kısa bir uyarı yaz.',
+    '2) Web aramasıyla bu talep için EN UYGUN İLK 5 muhatabı (kurum veya yerel işletme) ve gerçek iletişim bilgilerini (telefon/kısa hat/cep, sabit hat, e-posta, web sitesi) getir.',
+    '3) Bulamadığın iletişim bilgisini uydurma, "" bırak. SADECE geçerli JSON döndür, başka hiçbir metin yazma.',
+    '',
+    'JSON ŞEMASI:',
+    '{"analysis":{"scope":"KAMU veya OZEL_SEKTOR veya KARMA","mainCategory":"Ana Kategori (örn: Belediye veya Emlak)","subCategory":"Alt Kategori (örn: Kent Altyapısı veya Kiralık Konut)","suggestedTag":"Önerilen Etiket","isEmergency":false,"emergencyNote":""},"results":[{"name":"Kurum veya Firma Adı","entityType":"KAMU veya OZEL","phone":"Cep tel veya çağrı merkezi/kısa hat (örn 153, 444..., 05xx...)","landline":"Varsa diğer/sabit telefon","email":"Varsa e-posta","website":"Varsa https://...","location":"İlçe, İl","matchedTag":"Etiket","source":"Kaynak","reason":"Neden yetkili/uygun (1 kısa cümle)"}]}'
+  ].filter(Boolean).join('\n');
+}
+
+function buildCompactFormatterPrompt(rawText, location) {
+  return [
+    'Aşağıdaki araştırma notundan en uygun İLK 5 kurum/işletmeyi ve analiz özetini SADECE geçerli JSON olarak çıkar.',
+    'Şema: {"analysis":{"scope":"KAMU|OZEL_SEKTOR|KARMA","mainCategory":"","subCategory":"","suggestedTag":"","isEmergency":false,"emergencyNote":""},"results":[{"name":"","entityType":"KAMU|OZEL","phone":"","landline":"","email":"","website":"","location":"","matchedTag":"","source":"","reason":""}]}',
+    `Lokasyon: ${location || 'Türkiye'}`,
+    '',
+    String(rawText || '').slice(0, 5000)
+  ].join('\n');
 }
 
 async function fetchOpenAIWithRetry(url, apiKey, payload, maxRetries = 1) {
@@ -483,7 +205,7 @@ async function callProviderJson({ provider, apiKey, model, prompt }) {
       },
       body: JSON.stringify({
         model,
-        max_tokens: 2400,
+        max_tokens: 2000,
         messages: [{ role: 'user', content: prompt }]
       })
     });
@@ -515,170 +237,71 @@ async function callProviderJson({ provider, apiKey, model, prompt }) {
   return data.choices?.[0]?.message?.content || '';
 }
 
-async function runGeminiSinglePass({ apiKey, model, prompt, location, primaryTag }) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-  const searchRes = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-    body: JSON.stringify({
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      tools: [{ google_search: {} }],
-      generationConfig: {
-        temperature: 0.2,
-        thinkingConfig: { thinkingBudget: 0 }
+async function runFastProviderSearch({ provider, apiKey, model, prompt, location }) {
+  if (provider === 'gemini') {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        tools: [{ google_search: {} }],
+        generationConfig: {
+          temperature: 0.15,
+          thinkingConfig: { thinkingBudget: 0 }
+        }
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error?.message || `Gemini arama hatası (${res.status})`);
+
+    const rawText = (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('\n').trim();
+    if (!rawText) throw new Error('Gemini yanıt döndürmedi.');
+
+    try {
+      return parseJsonSafely(rawText);
+    } catch {
+      const jsonText = await callProviderJson({ provider, apiKey, model, prompt: buildCompactFormatterPrompt(rawText, location) });
+      return parseJsonSafely(jsonText);
+    }
+  }
+
+  if (provider === 'openai') {
+    const data = await fetchOpenAIWithRetry('https://api.openai.com/v1/responses', apiKey, {
+      model,
+      reasoning: { effort: 'low' },
+      tools: [{ type: 'web_search', search_context_size: 'low' }],
+      max_output_tokens: 1400,
+      input: prompt
+    });
+
+    let rawText = data.output_text || '';
+    if (!rawText) {
+      const chunks = [];
+      for (const item of data.output || []) {
+        for (const part of item.content || []) {
+          if (part.text) chunks.push(part.text);
+        }
       }
-    })
-  });
-
-  const searchData = await searchRes.json();
-  if (!searchRes.ok) {
-    throw new Error(searchData.error?.message || `Gemini arama hatası (${searchRes.status})`);
-  }
-
-  const candidate = searchData.candidates?.[0];
-  const rawText = (candidate?.content?.parts || []).map((p) => p.text || '').join('\n').trim();
-  const chunks = candidate?.groundingMetadata?.groundingChunks || [];
-  if (!rawText) throw new Error('Gemini web aramasından yanıt dönmedi.');
-
-  // Doğrudan JSON ayrıştır; yalnızca bozuk gelirse 2. formatlama çağrısına düş
-  try {
-    const parsed = parseJsonSafely(rawText);
-    if (Array.isArray(parsed?.results) && parsed.results.length > 0) {
-      return { parsed, groundingChunks: chunks };
+      rawText = chunks.join('\n').trim();
     }
-  } catch {}
+    if (!rawText) throw new Error('OpenAI yanıt döndürmedi.');
 
-  const groundingSources = chunks
-    .map((c) => (c.web ? `${c.web.title || 'Kaynak'} (${c.web.uri || ''})` : ''))
-    .filter(Boolean);
-  const formatterPrompt = buildFormatterPrompt({ researchText: rawText, groundingSources, location, primaryTag });
-  const jsonText = await callProviderJson({ provider: 'gemini', apiKey, model, prompt: formatterPrompt });
-  return { parsed: parseJsonSafely(jsonText), groundingChunks: chunks };
-}
-
-async function runOpenAISinglePass({ apiKey, model, prompt, location, primaryTag }) {
-  const searchData = await fetchOpenAIWithRetry('https://api.openai.com/v1/responses', apiKey, {
-    model,
-    reasoning: { effort: 'low' },
-    tools: [{ type: 'web_search', search_context_size: 'low' }],
-    max_output_tokens: 1800,
-    input: prompt
-  });
-
-  let rawText = searchData.output_text || '';
-  if (!rawText) {
-    const chunks = [];
-    for (const item of searchData.output || []) {
-      for (const part of item.content || []) {
-        if (part.text) chunks.push(part.text);
-      }
+    try {
+      return parseJsonSafely(rawText);
+    } catch {
+      const jsonText = await callProviderJson({ provider, apiKey, model, prompt: buildCompactFormatterPrompt(rawText, location) });
+      return parseJsonSafely(jsonText);
     }
-    rawText = chunks.join('\n').trim();
   }
 
-  if (!rawText) throw new Error('OpenAI web aramasından yanıt dönmedi.');
-
-  // Doğrudan JSON ayrıştır; yalnızca bozuk gelirse 2. formatlama çağrısına düş
-  try {
-    const parsed = parseJsonSafely(rawText);
-    if (Array.isArray(parsed?.results) && parsed.results.length > 0) {
-      return { parsed, groundingChunks: [] };
-    }
-  } catch {}
-
-  const formatterPrompt = buildFormatterPrompt({ researchText: rawText, groundingSources: [], location, primaryTag });
-  const jsonText = await callProviderJson({ provider: 'openai', apiKey, model, prompt: formatterPrompt });
-  return { parsed: parseJsonSafely(jsonText), groundingChunks: [] };
-}
-
-function attachFallbackWebsites(results, groundingChunks = []) {
-  const domains = groundingChunks
-    .map((c) => {
-      const title = String(c?.web?.title || '').trim();
-      const uri = String(c?.web?.uri || '').trim();
-      const domainUrl = /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(title) ? `https://${title}` : uri;
-      return { title: trLower(title), url: normalizeWebsiteUrl(domainUrl) };
-    })
-    .filter((d) => d.url);
-
-  return results.map((item) => {
-    if (item.website) return item;
-    const nameTokens = trLower(item.name).split(/[^a-zçğıöşü0-9]+/i).filter((w) => w.length >= 4);
-    const matchedDomain = domains.find((d) => nameTokens.some((tok) => d.title.includes(tok)));
-    return matchedDomain ? { ...item, website: matchedDomain.url } : item;
-  });
-}
-
-const LOC_IGNORE_TOKENS = new Set([
-  'türkiye', 'turkiye', 'mah', 'mahallesi', 'cad', 'caddesi', 'sokak', 'sk',
-  'no', 'kat', 'daire', 'merkez', 'ilçesi', 'ilcesi', 'bölgesi', 'bolgesi'
-]);
-
-function computeLocationScore(candidateLocation = '', requestedLocation = '') {
-  const reqTokens = trLower(requestedLocation)
-    .split(/[^a-zçğıöşü0-9]+/i)
-    .filter((w) => w.length >= 3 && !LOC_IGNORE_TOKENS.has(w));
-  if (reqTokens.length === 0) return 0;
-
-  const candLower = trLower(candidateLocation);
-  let score = 0;
-  reqTokens.forEach((tok, idx) => {
-    if (candLower.includes(tok)) score += idx === 0 ? 3 : 2;
-  });
-  return score;
-}
-
-function getCandidateDedupKeys(item = {}) {
-  const mobile = extractTurkishMobileDigits(item.phone);
-  const landlineDigits = String(item.landline || '').replace(/\D/g, '');
-  const landline = landlineDigits.length >= 7 ? landlineDigits.slice(-10) : '';
-  const email = cleanOptionalEmail(item.email);
-  const name = trLower(item.name);
-  return { mobile, landline, email, name };
-}
-
-function dedupeCandidates(list = [], excludedList = []) {
-  const seenMobiles = new Set();
-  const seenLandlines = new Set();
-  const seenEmails = new Set();
-  const seenNames = new Set();
-
-  for (const ex of excludedList) {
-    const k = getCandidateDedupKeys(ex);
-    if (k.mobile) seenMobiles.add(k.mobile);
-    if (k.landline) seenLandlines.add(k.landline);
-    if (k.email) seenEmails.add(k.email);
-    if (k.name) seenNames.add(k.name);
-  }
-
-  const unique = [];
-  for (const item of list) {
-    const k = getCandidateDedupKeys(item);
-    if (k.mobile && seenMobiles.has(k.mobile)) continue;
-    if (k.landline && seenLandlines.has(k.landline)) continue;
-    if (k.email && seenEmails.has(k.email)) continue;
-    if (k.name && seenNames.has(k.name)) continue;
-
-    if (k.mobile) seenMobiles.add(k.mobile);
-    if (k.landline) seenLandlines.add(k.landline);
-    if (k.email) seenEmails.add(k.email);
-    if (k.name) seenNames.add(k.name);
-    unique.push(item);
-  }
-  return unique;
-}
-
-function sortByProximity(list = [], requestedLocation = '') {
-  return list
-    .map((item, idx) => ({ item, idx, locScore: computeLocationScore(item.location, requestedLocation) }))
-    .sort((a, b) => (b.locScore - a.locScore) || (a.idx - b.idx))
-    .map((entry) => entry.item);
+  const jsonText = await callProviderJson({ provider, apiKey, model, prompt });
+  return parseJsonSafely(jsonText);
 }
 
 async function searchProvidersByRequest({ keywords = '', location = '', tags = [], apiKey = '' }) {
   const startedAt = Date.now();
   const cleanTags = normalizeTags(tags);
-  const primaryTag = cleanTags[0] || 'Genel';
   const resolvedKey = resolveAdminApiKey(apiKey);
   const detected = detectProviderFromKey(resolvedKey);
 
@@ -686,60 +309,50 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
     throw new Error('WOZ AI araması için Admin Paneli → Ayarlar sekmesinden geçerli bir API anahtarı (Gemini AIza... veya OpenAI sk-proj-...) girip kaydedin.');
   }
 
-  console.log(`[AGENT SEARCH] provider=${detected.provider} model=${detected.model} loc="${location}" kw="${String(keywords).slice(0, 50)}"`);
+  console.log(`[AGENT SEARCH] provider=${detected.provider} model=${detected.model} loc="${location}" kw="${String(keywords).slice(0, 60)}"`);
 
-  const prompt = buildSinglePassPrompt({ keywords, location, cleanTags });
-  let parsed = null;
-  let groundingChunks = [];
+  const prompt = buildDirectTop5Prompt({ keywords, location, cleanTags });
+  const parsed = await runFastProviderSearch({
+    provider: detected.provider,
+    apiKey: resolvedKey,
+    model: detected.model,
+    prompt,
+    location
+  });
 
-  if (detected.provider === 'gemini') {
-    const out = await runGeminiSinglePass({ apiKey: resolvedKey, model: detected.model, prompt, location, primaryTag });
-    parsed = out.parsed;
-    groundingChunks = out.groundingChunks;
-  } else if (detected.provider === 'openai') {
-    const out = await runOpenAISinglePass({ apiKey: resolvedKey, model: detected.model, prompt, location, primaryTag });
-    parsed = out.parsed;
-    groundingChunks = out.groundingChunks;
-  } else {
-    const jsonText = await callProviderJson({ provider: detected.provider, apiKey: resolvedKey, model: detected.model, prompt });
-    parsed = parseJsonSafely(jsonText);
-  }
+  const rawAnalysis = parsed?.analysis || {};
+  const analysis = {
+    scope: String(rawAnalysis.scope || 'OZEL_SEKTOR').toUpperCase(),
+    mainCategory: String(rawAnalysis.mainCategory || '').trim(),
+    subCategory: String(rawAnalysis.subCategory || '').trim(),
+    suggestedTag: String(rawAnalysis.suggestedTag || cleanTags[0] || '').replace(/^#/, '').trim(),
+    isEmergency: Boolean(rawAnalysis.isEmergency),
+    emergencyNote: String(rawAnalysis.emergencyNote || '').trim()
+  };
 
-  const baseResults = attachFallbackWebsites(normalizeResults(parsed, location, primaryTag, 10), groundingChunks)
-    .filter((item) => !isAggregatorPortal(item));
+  const rawList = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.results) ? parsed.results : []);
+  const fallbackTag = analysis.suggestedTag || cleanTags[0] || 'Genel';
 
-  const enriched = await enrichCandidatesWithBudget(baseResults, 2200);
-  const cleaned = enriched
-    .filter((item) => !isAggregatorPortal(item))
-    .map((item) => ({
-      ...item,
-      phone: formatMobilePhone(item.phone),
-      landline: formatLandlinePhone(item.landline),
-      email: cleanOptionalEmail(item.email),
-      website: normalizeWebsiteUrl(item.website)
-    }))
-    .filter(hasAnyContact);
+  // Hiçbir filtreleme yapmadan doğrudan en uygun ilk 5 seçeneği temizleyip dön
+  const results = rawList.slice(0, 5).map((item, idx) => ({
+    name: String(item?.name || `Öneri ${idx + 1}`).trim(),
+    entityType: String(item?.entityType || (analysis.scope === 'KAMU' ? 'KAMU' : 'OZEL')).toUpperCase(),
+    phone: cleanContactText(item?.phone),
+    landline: cleanContactText(item?.landline),
+    email: cleanEmailText(item?.email),
+    website: normalizeWebsiteUrl(item?.website),
+    location: String(item?.location || location || 'Belirtilen Bölge').trim(),
+    matchedTag: String(item?.matchedTag || fallbackTag).replace(/^#/, '').trim(),
+    source: String(item?.source || 'Web Arama').trim(),
+    reason: String(item?.reason || 'Talep ile doğrudan ilgili muhatap').trim()
+  }));
 
-  const validPool = sortByProximity(dedupeCandidates(cleaned), location);
-
-  // Üst Bölüm: Lokasyona en yakın 4 aday (cep, sabit hat veya e-posta yeterli)
-  const nearestResults = validPool.slice(0, 4).map((item) => ({ ...item, group: 'nearest' }));
-
-  // Alt Bölüm: Üstteki 4'te yer almayan, doğrulanmış cep telefonu (05xx) olan adaylar
-  const mobileResults = dedupeCandidates(
-    validPool.slice(4).filter((item) => isValidMobilePhone(item.phone)),
-    nearestResults
-  )
-    .slice(0, 4)
-    .map((item) => ({ ...item, group: 'mobile' }));
-
-  const combined = [...nearestResults, ...mobileResults];
-  if (combined.length === 0) {
-    throw new Error('İletişim bilgisi doğrulanabilen yerel işletme bulunamadı. Anahtar kelimeyi veya lokasyonu sadeleştirip tekrar deneyin.');
+  if (results.length === 0) {
+    throw new Error('AI bu talep için uygun bir muhatap döndürmedi. Lütfen talep metnini kontrol edip tekrar deneyin.');
   }
 
   const durationMs = Date.now() - startedAt;
-  console.log(`[AGENT SEARCH DONE] ${combined.length} aday (${nearestResults.length} yakın + ${mobileResults.length} GSM) ${durationMs}ms`);
+  console.log(`[AGENT SEARCH DONE] ${results.length} sonuç (${analysis.mainCategory || '-'}) ${durationMs}ms`);
 
   return {
     mode: 'live',
@@ -747,12 +360,9 @@ async function searchProvidersByRequest({ keywords = '', location = '', tags = [
     providerLabel: detected.label,
     model: detected.model,
     durationMs,
-    count: combined.length,
-    nearestCount: nearestResults.length,
-    mobileCount: mobileResults.length,
-    nearestResults,
-    mobileResults,
-    results: combined
+    analysis,
+    count: results.length,
+    results
   };
 }
 
@@ -806,7 +416,7 @@ function capitalizeTr(word) {
   return word.charAt(0).toLocaleUpperCase('tr-TR') + word.slice(1);
 }
 
-function generateMockNewTags(requestText) {
+function generateFallbackTags(requestText) {
   const tokens = trLower(requestText)
     .split(/[^a-zçğıöşü0-9]+/i)
     .filter((w) => w.length >= 2 && !TR_STOP_WORDS.has(w) && !EXTRA_STOP_WORDS.has(w));
@@ -818,7 +428,7 @@ function generateMockNewTags(requestText) {
     suggestions.push({
       tag_name: `${capitalizeTr(unique[0])} ${capitalizeTr(unique[1])}`,
       keywords: unique.slice(0, 4),
-      reason: 'Talep metnindeki ana hizmet ifadesinden türetildi'
+      reason: 'Talep metninden türetildi'
     });
   }
   for (const w of unique.slice(0, 3)) {
@@ -850,17 +460,16 @@ function buildTaggingPrompt({ keywords, location, existingTags }) {
     : '(Sistemde henüz kayıtlı etiket yok)';
 
   return [
-    'Sen bir hizmet pazaryeri taksonomi ve etiketleme uzmanısın.',
-    `Müşteri Talebi: "${keywords}"`,
+    'Sen bir hizmet ve kamu bildirimi taksonomi uzmanısın.',
+    `Talep / Bildirim: "${keywords}"`,
     location ? `Lokasyon: "${location}"` : '',
     '',
     'Sistemdeki MEVCUT Etiketler:',
     existingLines,
     '',
     'GÖREV:',
-    '1) Önce talebi yukarıdaki MEVCUT etiketlerden biri (veya en fazla 2 tanesi) ile anlam olarak eşleştir.',
-    '2) Uygun mevcut etiket varsa "matchedTags" dizisine birebir adını yaz ve "suggestedNewTags" boş ([]) bırak.',
-    '3) Hiçbiri karşılamıyorsa "matchedTags" boş ([]) bırak ve "suggestedNewTags" içine 3 adet kısa Türkçe kategori etiketi öner.',
+    '1) Talebin muhatabına göre (Belediye/Kamu veya Özel Sektör) mevcut etiketlerden uygun olan varsa "matchedTags" içine birebir adını yaz, "suggestedNewTags" boş ([]) kalsın.',
+    '2) Mevcut etiketlerde karşılığı yoksa "matchedTags" boş ([]) bırak ve 3 adet kısa Türkçe kategori etiketi öner.',
     '',
     'Sadece geçerli JSON döndür:',
     '{"matchedTags":["MevcutEtiketAdi"],"suggestedNewTags":[{"tag_name":"Yeni Etiket","keywords":["kelime1","kelime2","kelime3"],"reason":"Kısa gerekçe"}]}'
@@ -955,7 +564,7 @@ async function suggestOrMatchTags({ keywords = '', location = '', existingTags =
     model: detected.model,
     action: 'suggest_new',
     matchedTags: [],
-    suggestedNewTags: uniqueSuggestions.length ? uniqueSuggestions : generateMockNewTags(cleanText)
+    suggestedNewTags: uniqueSuggestions.length ? uniqueSuggestions : generateFallbackTags(cleanText)
   };
 }
 
@@ -1004,19 +613,17 @@ function toSafeArray(val) {
   return [];
 }
 
-function normalizePhone10(raw) {
-  const str = String(raw || '').trim();
-  if (!str || /doğrulan|belirtilmedi|bulunamadı|yok|unknown/i.test(str)) return null;
+function normalizePhoneForStorage(raw) {
+  const str = cleanContactText(raw);
+  if (!str) return null;
   const digits = str.replace(/\D/g, '');
-  if (digits.length < 7) return null;
+  if (digits.length < 3) return null;
   if (digits.length >= 10) return digits.slice(-10);
   return digits;
 }
 
 function isRealEmail(raw) {
-  const str = String(raw || '').trim();
-  if (!str || /doğrulan|belirtilmedi|bulunamadı|yok|unknown/i.test(str)) return false;
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(str);
+  return Boolean(cleanEmailText(raw));
 }
 
 function cleanStringArray(arr) {
@@ -1091,11 +698,9 @@ async function saveOrUpdateProvider({ candidate, request }) {
   if (schema.size === 0) throw new Error('service_providers tablosu bulunamadı.');
 
   const name = String(candidate.name || 'AI Önerilen Sağlayıcı').trim();
-  const mobilePhone = normalizePhone10(candidate.phone);
-  const landlinePhone = normalizePhone10(candidate.landline);
-  const primaryPhone = mobilePhone || landlinePhone;
-  const validLandlineFormatted = formatLandlinePhone(candidate.landline);
-  const validEmail = isRealEmail(candidate.email) ? String(candidate.email).trim().toLowerCase() : null;
+  const primaryPhone = normalizePhoneForStorage(candidate.phone) || normalizePhoneForStorage(candidate.landline);
+  const secondaryLandline = cleanContactText(candidate.landline);
+  const validEmail = cleanEmailText(candidate.email) || null;
   const location = String(candidate.location || request?.location || '').trim();
   const { city, district } = parseCityDistrict(location);
   const sourceText = String(candidate.source || 'AI_AGENT').trim();
@@ -1118,7 +723,7 @@ async function saveOrUpdateProvider({ candidate, request }) {
   );
 
   let existing = null;
-  if (primaryPhone) {
+  if (primaryPhone && primaryPhone.length >= 7) {
     const r = await pool.query(
       `SELECT * FROM service_providers
        WHERE RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10) = $1
@@ -1192,22 +797,20 @@ async function saveOrUpdateProvider({ candidate, request }) {
   }
   if (schema.has('communication_channels')) {
     const channels = [];
-    if (mobilePhone) channels.push('PHONE', 'SMS', 'WHATSAPP');
-    else if (landlinePhone) channels.push('PHONE');
+    if (primaryPhone) channels.push('PHONE', 'SMS');
     if (validEmail) channels.push('EMAIL');
-    const finalChannels = channels.length ? channels : ['PHONE', 'SMS', 'EMAIL'];
-    record.communication_channels = formatArrayForColumn(schema.get('communication_channels'), finalChannels);
+    record.communication_channels = formatArrayForColumn(schema.get('communication_channels'), channels.length ? channels : ['PHONE', 'EMAIL']);
   }
   if (schema.has('priority_score')) record.priority_score = 100;
   if (schema.has('tags')) record.tags = formatArrayForColumn(schema.get('tags'), mergedTags);
-  if (schema.has('source')) record.source = 'AI_AGENT';
+  if (schema.has('source')) record.source = candidate.entityType === 'KAMU' ? 'PUBLIC_INSTITUTION' : 'AI_AGENT';
   if (schema.has('address')) record.address = location || null;
   if (schema.has('city') && city) record.city = city;
   if (schema.has('district') && district) record.district = district;
   if (schema.has('description')) {
     const descParts = [
       reasonText,
-      validLandlineFormatted ? `Sabit Tel: ${validLandlineFormatted}` : '',
+      secondaryLandline ? `Diğer Tel: ${secondaryLandline}` : '',
       candidate.website ? `Web: ${candidate.website}` : '',
       sourceText ? `Kaynak: ${sourceText}` : ''
     ].filter(Boolean);
@@ -1226,7 +829,7 @@ async function saveOrUpdateProvider({ candidate, request }) {
 async function saveProviderAndSendOutreach({ candidate = {}, request = {}, channels = ['SMS'], customMessage = '' }) {
   const name = String(candidate.name || '').trim();
   if (!name) {
-    const err = new Error('Sağlayıcı firma adı boş olamaz.');
+    const err = new Error('Sağlayıcı veya kurum adı boş olamaz.');
     err.statusCode = 400;
     throw err;
   }
@@ -1237,12 +840,11 @@ async function saveProviderAndSendOutreach({ candidate = {}, request = {}, chann
 
   const wantSms = requestedChannels.includes('SMS');
   const wantEmail = requestedChannels.includes('EMAIL');
-  const mobilePhone = normalizePhone10(candidate.phone);
-  const landlinePhone = normalizePhone10(candidate.landline);
-  const validEmail = isRealEmail(candidate.email) ? String(candidate.email).trim().toLowerCase() : null;
+  const targetPhone = normalizePhoneForStorage(candidate.phone) || normalizePhoneForStorage(candidate.landline);
+  const validEmail = cleanEmailText(candidate.email) || null;
 
-  if (wantSms && !wantEmail && !mobilePhone) {
-    const err = new Error('SMS göndermek için cep telefonu gerekli. "Düzenle" butonundan cep telefonu girebilir veya E-posta kanalını kullanabilirsiniz.');
+  if (wantSms && !wantEmail && !targetPhone) {
+    const err = new Error('SMS göndermek için telefon numarası gerekli. "Düzenle" butonundan telefon girebilir veya E-posta kanalını kullanabilirsiniz.');
     err.statusCode = 400;
     throw err;
   }
@@ -1251,8 +853,8 @@ async function saveProviderAndSendOutreach({ candidate = {}, request = {}, chann
     err.statusCode = 400;
     throw err;
   }
-  if (!mobilePhone && !landlinePhone && !validEmail) {
-    const err = new Error('Sağlayıcı kaydetmek için geçerli bir telefon veya e-posta adresi gerekli.');
+  if (!targetPhone && !validEmail) {
+    const err = new Error('Kaydetmek için en az bir telefon veya e-posta adresi gerekli.');
     err.statusCode = 400;
     throw err;
   }
@@ -1263,29 +865,29 @@ async function saveProviderAndSendOutreach({ candidate = {}, request = {}, chann
   const reqLoc = String(request?.location || candidate.location || 'bölgeniz').trim();
   const reqText = String(request?.raw_text || candidate.matchedTag || 'hizmet talebi').trim();
   const finalMessage = String(customMessage || '').trim() ||
-    `Merhaba ${name}, Mobool üzerinden ${reqLoc} bölgesinde "${reqText}" konulu yeni bir müşteri talebi (#REQ-${reqId}) bulunmaktadır. Hizmet verebilirseniz dönüşünüzü rica ederiz.`;
+    `Merhaba ${name}, Mobool üzerinden ${reqLoc} bölgesinde "${reqText}" konulu yeni bir talep/bildirim (#REQ-${reqId}) bulunmaktadır. Dönüşünüzü rica ederiz.`;
 
   const dispatches = [];
   const warnings = [];
 
   if (wantSms) {
-    if (mobilePhone) {
-      const smsRes = await sendSmsAdapter({ to: mobilePhone, message: finalMessage, requestId: reqId, providerName: name });
+    if (targetPhone) {
+      const smsRes = await sendSmsAdapter({ to: targetPhone, message: finalMessage, requestId: reqId, providerName: name });
       dispatches.push(smsRes);
       await logNotificationToDb({
         requestId: reqId,
-        recipient: mobilePhone,
+        recipient: targetPhone,
         body: `[SIMÜLASYON SMS | AI Kayıt #${provider.id}: ${name}] ${finalMessage}`,
         status: 'SIMULATED_SMS'
       });
     } else {
-      warnings.push('Cep telefonu olmadığı için SMS atlandı.');
+      warnings.push('Telefon numarası olmadığı için SMS atlandı.');
     }
   }
 
   if (wantEmail) {
     if (validEmail) {
-      const subject = `Mobool Yeni Hizmet Talebi (#REQ-${reqId}) - ${reqLoc}`;
+      const subject = `Mobool Yeni Talep / Bildirim (#REQ-${reqId}) - ${reqLoc}`;
       const emailRes = await sendEmailAdapter({ to: validEmail, subject, message: finalMessage, requestId: reqId, providerName: name });
       dispatches.push(emailRes);
       await logNotificationToDb({
@@ -1323,7 +925,7 @@ async function getProviderProfile({ id, phone }) {
     row = r.rows[0] || null;
   }
   if (!row && phone) {
-    const norm = normalizePhone10(phone);
+    const norm = normalizePhoneForStorage(phone);
     if (norm) {
       const r = await pool.query(
         `SELECT * FROM service_providers
@@ -1378,9 +980,9 @@ async function updateProviderProfile(id, payload = {}) {
   }
 
   if (payload.phone !== undefined) {
-    const normPhone = normalizePhone10(payload.phone);
-    if (!normPhone) {
-      const err = new Error('Geçerli bir telefon numarası girin (en az 10 hane).');
+    const normPhone = normalizePhoneForStorage(payload.phone);
+    if (!normPhone || normPhone.length < 7) {
+      const err = new Error('Geçerli bir telefon numarası girin.');
       err.statusCode = 400;
       throw err;
     }
@@ -1594,7 +1196,7 @@ async function reviseOfferAndReturnToPool({
 }
 
 // =====================================================================
-// MÜŞTERİ ETİKET ÖNERİSİ (PASİF - RAILWAY KEY KULLANMAZ) & TAG KAYDI
+// MÜŞTERİ ETİKET ÖNERİSİ (PASİF) & TAG KAYDI
 // =====================================================================
 
 let resolvedTagsTableName = null;
@@ -1615,7 +1217,7 @@ async function suggestCustomerRequestTags() {
   return {
     mode: 'disabled',
     suggestions: [],
-    message: 'Müşteri tarafı AI etiket önerisi pasif durumda; Railway API key kullanımı kapalı.'
+    message: 'Müşteri tarafı AI etiket önerisi pasif durumda.'
   };
 }
 
