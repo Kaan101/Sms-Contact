@@ -1,6 +1,9 @@
 // backend/services/agentSearchService.js
 const { pool } = require('../config/db');
 
+// Railway ENV üzerinden API key okuma tamamen pasif; yalnızca Admin ekranından gönderilen key kullanılır.
+const ALLOW_RAILWAY_ENV_AI_KEY = false;
+
 function trLower(str) {
   return String(str || '').toLocaleLowerCase('tr-TR').trim();
 }
@@ -15,10 +18,27 @@ function normalizeTags(tags) {
   return [];
 }
 
+function resolveAdminApiKey(explicitKey = '') {
+  const fromUi = String(explicitKey || '').trim();
+  if (fromUi) return fromUi;
+
+  if (ALLOW_RAILWAY_ENV_AI_KEY) {
+    return String(
+      process.env.AI_API_KEY ||
+      process.env.GEMINI_API_KEY ||
+      process.env.OPENAI_API_KEY ||
+      process.env.ANTHROPIC_API_KEY ||
+      ''
+    ).trim();
+  }
+
+  return '';
+}
+
 function detectProviderFromKey(rawKey = '') {
   const key = String(rawKey || '').trim();
   if (!key) {
-    return { provider: 'mock', label: 'Test / Mock Modu', model: 'mock-v1' };
+    return { provider: 'none', label: 'API Anahtarı Tanımlı Değil', model: '-' };
   }
   if (key.startsWith('AIza')) {
     return { provider: 'gemini', label: 'Google Gemini (Web Arama)', model: 'gemini-2.5-flash' };
@@ -38,25 +58,20 @@ function detectProviderFromKey(rawKey = '') {
   throw new Error('Desteklenmeyen API key formatı. Geçerli önekler: AIza..., sk-..., sk-ant-..., sk-or-..., gsk_...');
 }
 
-function resolveEnvApiKey(explicitKey = '') {
-  return String(
-    explicitKey ||
-    process.env.AI_API_KEY ||
-    process.env.GEMINI_API_KEY ||
-    process.env.OPENAI_API_KEY ||
-    process.env.ANTHROPIC_API_KEY ||
-    ''
-  ).trim();
-}
-
 // =====================================================================
-// GSM (05XX) + SABİT HAT + E-POSTA DOĞRULAMA & WEB KAZIMA
+// GSM (05XX) + SABİT HAT + E-POSTA DOĞRULAMA & HIZLI WEB KAZIMA
 // =====================================================================
 
 const EMAIL_BLACKLIST = [
   'example.com', 'sentry.io', 'wixpress.com', 'schema.org', 'w3.org',
   'googleapis.com', 'googleusercontent.com', 'cloudflare.com', 'wordpress.org',
   'noreply', 'no-reply', 'donotreply', 'mailer-daemon', 'yourname@', 'email@'
+];
+
+const PORTAL_DOMAIN_BLACKLIST = [
+  'sahibinden.com', 'hepsiemlak.com', 'emlakjet.com', 'zingat.com',
+  'armut.com', 'sikayetvar.com', 'wikipedia.org', 'trendyol.com',
+  'hepsiburada.com', 'n11.com'
 ];
 
 function extractTurkishMobileDigits(raw) {
@@ -130,6 +145,15 @@ function hasAnyContact(item) {
     formatLandlinePhone(item?.landline) ||
     cleanOptionalEmail(item?.email)
   );
+}
+
+function isAggregatorPortal(item = {}) {
+  const urlAndSource = trLower(`${item.website || ''} ${item.source || ''}`);
+  const nameLower = trLower(item.name || '');
+  return PORTAL_DOMAIN_BLACKLIST.some((domain) => {
+    const brand = domain.split('.')[0];
+    return urlAndSource.includes(domain) || nameLower === brand || nameLower.includes(domain);
+  });
 }
 
 function extractContactsFromHtml(html) {
@@ -223,30 +247,7 @@ function extractContactsFromHtml(html) {
   return result;
 }
 
-function findContactPageUrl(html, baseUrl) {
-  if (!html || !baseUrl) return '';
-  const linkMatches = [...html.matchAll(/<a[^>]+href=["']([^"']+)["'][^>]*>/gi)];
-  for (const m of linkMatches) {
-    const href = (m[1] || '').trim();
-    if (!href || href.startsWith('#') || href.startsWith('mailto:') || href.startsWith('tel:') || href.startsWith('javascript:')) {
-      continue;
-    }
-    if (/iletisim|iletişim|contact|bize-ulasin|hakkimizda/i.test(href)) {
-      try {
-        return new URL(href, baseUrl).href;
-      } catch {
-        continue;
-      }
-    }
-  }
-  try {
-    return new URL('/iletisim', baseUrl).href;
-  } catch {
-    return '';
-  }
-}
-
-async function fetchHtmlWithTimeout(url, timeoutMs = 3500) {
+async function fetchHtmlWithTimeout(url, timeoutMs = 1500) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -263,7 +264,7 @@ async function fetchHtmlWithTimeout(url, timeoutMs = 3500) {
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('text/html') && !contentType.includes('text/plain')) return '';
     const text = await res.text();
-    return text.slice(0, 250000);
+    return text.slice(0, 150000);
   } catch {
     return '';
   } finally {
@@ -271,13 +272,14 @@ async function fetchHtmlWithTimeout(url, timeoutMs = 3500) {
   }
 }
 
-async function enrichCandidateContacts(item) {
+async function enrichCandidateContactsFast(item) {
   const validMobile = formatMobilePhone(item.phone);
   const validLandline = formatLandlinePhone(item.landline) || (!validMobile ? formatLandlinePhone(item.phone) : '');
   const validEmail = cleanOptionalEmail(item.email);
   const website = normalizeWebsiteUrl(item.website || item.source);
 
-  if (!website || (validMobile && validLandline && validEmail)) {
+  // Cep telefonu ve e-posta zaten varsa web sitesine hiç gitme
+  if (!website || (validMobile && validEmail)) {
     return {
       ...item,
       phone: validMobile,
@@ -291,25 +293,12 @@ async function enrichCandidateContacts(item) {
   let landline = validLandline;
   let email = validEmail;
 
-  const homeHtml = await fetchHtmlWithTimeout(website, 3000);
+  const homeHtml = await fetchHtmlWithTimeout(website, 1500);
   if (homeHtml) {
     const homeContacts = extractContactsFromHtml(homeHtml);
     if (!phone && homeContacts.phone) phone = homeContacts.phone;
     if (!landline && homeContacts.landline) landline = homeContacts.landline;
     if (!email && homeContacts.email) email = homeContacts.email;
-
-    if (!phone || !landline || !email) {
-      const contactUrl = findContactPageUrl(homeHtml, website);
-      if (contactUrl && contactUrl !== website) {
-        const contactHtml = await fetchHtmlWithTimeout(contactUrl, 3000);
-        if (contactHtml) {
-          const contactPageData = extractContactsFromHtml(contactHtml);
-          if (!phone && contactPageData.phone) phone = contactPageData.phone;
-          if (!landline && contactPageData.landline) landline = contactPageData.landline;
-          if (!email && contactPageData.email) email = contactPageData.email;
-        }
-      }
-    }
   }
 
   return {
@@ -321,79 +310,68 @@ async function enrichCandidateContacts(item) {
   };
 }
 
+// Tüm adayların web kazıması toplamda en fazla 2.2 saniye sürer; yavaş siteler aramayı kilitlemez
+async function enrichCandidatesWithBudget(candidates, totalBudgetMs = 2200) {
+  const results = candidates.map((item) => ({ ...item }));
+
+  const tasks = candidates.map((item, idx) =>
+    enrichCandidateContactsFast(item)
+      .then((enriched) => {
+        results[idx] = enriched;
+      })
+      .catch(() => {})
+  );
+
+  await Promise.race([
+    Promise.allSettled(tasks),
+    new Promise((resolve) => setTimeout(resolve, totalBudgetMs))
+  ]);
+
+  return results;
+}
+
 // =====================================================================
-// WOZ SAĞLAYICI ARAMA (EN YAKIN 4 + CEP TELEFONLU 4)
+// TEK TURLU HIZLI WOZ ARAMA (MESLEK DÖNÜŞÜMÜ + EN YAKIN 4 + CEP TELEFONLU 4)
 // =====================================================================
-function buildResearchPrompt({ keywords, location, cleanTags, searchMode = 'nearest', excludeNames = [] }) {
+
+function buildSinglePassPrompt({ keywords, location, cleanTags }) {
   const tagText = cleanTags.length ? cleanTags.join(', ') : '';
   const locText = location.trim() || 'İstanbul, Türkiye';
   const kwText = keywords.trim() || tagText || 'Teknik servis';
-  const excludeLine = excludeNames.length
-    ? `- Şu firmaları zaten listeledik, bunların DIŞINDA yeni işletmeler bul: ${excludeNames.join(', ')}`
-    : '';
-
-  const roleTranslationRule = [
-    '- ÖNCE MESLEK / İŞLETME TÜRÜNÜ BELİRLE: Müşterinin yazdığı ifade bir ihtiyaçtır; arama yaparken ihtiyacı kelimesi kelimesine değil, o hizmeti veren GERÇEK İŞLETME / MESLEK TÜRÜNÜ ara.',
-    '  * Örnek: "Kiralık Ev / Kiralık Daire / Satılık Arsa" -> o bölgedeki gerçek Emlak Ofisleri, Gayrimenkul Danışmanlık firmaları (Remax, Coldwell Banker ofisleri veya yerel emlakçılar).',
-    '  * Örnek: "Kombi su akıtıyor" -> Kombi Teknik Servisi; "Musluk tamiri" -> Su Tesisatçısı; "Diş ağrısı" -> Diş Kliniği.',
-    '- İLAN / PAZARYERİ PORTALLARINI ASLA LİSTELEME: sahibinden.com, hepsiemlak.com, emlakjet.com, zingat.com, armut.com, sikayetvar.com gibi aracı siteleri kesinlikle firma olarak önerme; sadece doğrudan ulaşılabilen gerçek yerel işletme/ofis/ustaları getir.'
-  ].join('\n');
-
-  if (searchMode === 'mobile') {
-    return [
-      'Türkiye hizmet piyasası için Google/web araması yaparak müşterinin ihtiyacını karşılayacak GERÇEK İŞLETME/OFİS/USTALARI ve DOĞRUDAN CEP TELEFONU (GSM) BİLGİLERİNİ bul.',
-      `Hedef Lokasyon: ${locText}`,
-      `Müşteri İhtiyacı / Talep: ${kwText}`,
-      tagText ? `Etiketler: ${tagText}` : '',
-      '',
-      'Kesin Kurallar:',
-      roleTranslationRule,
-      `- "${locText}" lokasyonuna en yakın olacak şekilde (gerekirse komşu semt/ilçeler veya aynı il dahil) bu hizmeti veren 6 ila 8 adet gerçek işletme/ofis/usta bul.`,
-      '- ZORUNLU KRİTER: SADECE gerçek Türkiye CEP TELEFONU / GSM / WhatsApp numarası (05xx veya +90 5xx) bulunan işletmeleri listele.',
-      '- Cep telefonu olan işletmenin ayrıca normal/sabit telefonu (02xx, 03xx, 04xx, 0850, 444), e-posta adresi ve resmi web sitesi varsa bunları da mutlaka çıkar.',
-      excludeLine,
-      '- Bulamadığın hiçbir bilgiyi uydurma, sadece boş bırak.',
-      '- Listeyi hedef lokasyona EN YAKINDAN EN UZAĞA doğru sırala.'
-    ].filter(Boolean).join('\n');
-  }
+  const primaryTag = cleanTags[0] || 'Genel';
 
   return [
-    'Türkiye hizmet piyasası için Google/web araması yaparak müşterinin ihtiyacını karşılayacak, hedef lokasyona EN YAKIN gerçek işletme/ofis/ustaları bul.',
+    'Türkiye hizmet piyasası için web araması yaparak müşterinin ihtiyacını karşılayan 8 ila 10 adet GERÇEK yerel işletme/ofis/usta bul.',
     `Hedef Lokasyon: ${locText}`,
-    `Müşteri İhtiyacı / Talep: ${kwText}`,
+    `Müşteri Talebi: ${kwText}`,
     tagText ? `Etiketler: ${tagText}` : '',
     '',
-    'Kesin Kurallar:',
-    roleTranslationRule,
-    `- ÖNCELİKLE tam olarak "${locText}" içinde (yetmezse hemen komşu semt/ilçelerde) bu hizmeti fiilen veren EN YAKIN 6 ila 8 adet gerçek ve aktif işletme/ofis/usta bul.`,
-    '- Her işletmenin en az bir gerçek iletişim bilgisi olmalı: cep telefonu (05xx), normal/sabit telefon (02xx, 03xx, 04xx, 0850, 444) VEYA e-posta adresi yeterlidir.',
-    '- Her işletme için mevcut olan TÜM iletişim bilgilerini topla: Cep telefonu (varsa), normal/sabit telefon (varsa), e-posta adresi (varsa) ve resmi web sitesi URL (varsa).',
-    '- Bulamadığın hiçbir bilgiyi uydurma, sadece boş bırak.',
-    '- Listeyi hedef lokasyona EN YAKINDAN EN UZAĞA doğru sırala.'
+    'KURALLAR:',
+    '1) İHTİYAÇ -> MESLEK DÖNÜŞÜMÜ: Müşterinin yazdığı ifadeyi kelime kelime değil, o hizmeti veren GERÇEK İŞLETME TÜRÜNÜ ara (ör. "Kiralık Ev / Daire" -> o bölgedeki Emlak Ofisleri / Gayrimenkul Danışmanları; "Musluk akıtıyor" -> Su Tesisatçısı; "Kombi arıza" -> Kombi Servisi).',
+    '2) PORTAL YASAĞI: sahibinden.com, hepsiemlak.com, emlakjet.com, zingat.com, armut.com, sikayetvar.com gibi aracı ilan portallarını ASLA ekleme.',
+    '3) İLETİŞİM DAĞILIMI: Listede hedef lokasyona EN YAKIN işletmeler (cep, sabit hat veya e-posta bulunan) ve en az 5 adet doğrudan Türkiye CEP TELEFONU (05xx / +90 5xx) olan işletme yer alsın.',
+    '4) Her işletmede varsa cep telefonu ("phone"), sabit/normal telefon ("landline"), e-posta ("email") ve resmi web sitesi ("website") alanlarını doldur. Bulamadığın alanı uydurma, "" bırak.',
+    '5) Yakından uzağa sırala. SADECE geçerli JSON döndür, ek açıklama yazma.',
+    '',
+    `Varsayılan Etiket: ${primaryTag}`,
+    'JSON Şeması:',
+    '{"results":[{"name":"Firma Adı","phone":"05xx xxx xx xx veya boş string","landline":"02xx xxx xx xx veya boş string","email":"info@... veya boş string","website":"https://... veya boş string","location":"Semt/İlçe, İl","matchedTag":"İlgili Meslek/Etiket","source":"Kaynak site","reason":"Kısa uygunluk notu"}]}'
   ].filter(Boolean).join('\n');
 }
 
-function buildFormatterPrompt({ researchText, groundingSources, location, primaryTag, searchMode = 'nearest' }) {
+function buildFormatterPrompt({ researchText, groundingSources, location, primaryTag }) {
   const sourcesBlock = groundingSources.length
-    ? `\nDoğrulanmış Web Kaynakları:\n${groundingSources.slice(0, 12).join('\n')}`
+    ? `\nDoğrulanmış Web Kaynakları:\n${groundingSources.slice(0, 10).join('\n')}`
     : '';
 
-  const modeRule = searchMode === 'mobile'
-    ? 'CEP TELEFONU (05xx / +90 5xx) bulunan EN FAZLA 8 adet hizmet sağlayıcıyı hedef lokasyona en yakından en uzağa sıralı dönüştür.'
-    : 'Telefonu (cep veya sabit) ya da e-posta adresi bulunan EN YAKIN 8 adet hizmet sağlayıcıyı hedef lokasyona en yakından en uzağa sıralı dönüştür.';
-
   return [
-    `Aşağıdaki araştırma notlarından ${modeRule}`,
-    'Sadece geçerli JSON döndür. Metin içinde çift tırnak kullanman gerekirse tek tırnak kullan.',
-    'Cep telefonunu (05xx) "phone" alanına, normal/sabit telefonu (02xx, 03xx, 04xx, 0850, 444) "landline" alanına yaz. Bulunmayan alanlar için boş string ("") yaz; asla uyarı metni ekleme.',
-    'Şema:',
-    '{"results":[{"name":"Firma Adı","phone":"05xx xxx xx xx veya boş string","landline":"02xx xxx xx xx veya boş string","email":"info@... veya boş string","website":"https://... veya boş string","location":"İlçe, İl","matchedTag":"İlgili Etiket","source":"Web sitesi adı veya rehber","reason":"Yakınlık ve neden uygun (maksimum 1 kısa cümle)"}]}',
-    '',
+    'Aşağıdaki araştırma metninden en fazla 10 adet gerçek yerel işletmeyi hedef lokasyona yakından uzağa sıralı JSON olarak çıkar.',
+    'İlan portallarını (sahibinden, hepsiemlak, emlakjet, armut) alma. Bulunmayan alanlar için "" yaz.',
+    'Şema: {"results":[{"name":"Firma Adı","phone":"05xx... veya boş","landline":"02xx... veya boş","email":"... veya boş","website":"https://... veya boş","location":"İlçe, İl","matchedTag":"Etiket","source":"Kaynak","reason":"Kısa not"}]}',
     `Hedef Lokasyon: ${location || 'Belirtilen Bölge'}`,
     `Varsayılan Etiket: ${primaryTag || 'Genel'}`,
     '',
-    'Araştırma Notları:',
-    researchText,
+    researchText.slice(0, 6000),
     sourcesBlock
   ].join('\n');
 }
@@ -417,7 +395,7 @@ function parseJsonSafely(rawText) {
   return JSON.parse(cleaned);
 }
 
-function normalizeResults(parsed, fallbackLocation, fallbackTag, maxItems = 8) {
+function normalizeResults(parsed, fallbackLocation, fallbackTag, maxItems = 10) {
   const list = Array.isArray(parsed) ? parsed : parsed?.results;
   if (!Array.isArray(list) || list.length === 0) return [];
 
@@ -440,6 +418,31 @@ function normalizeResults(parsed, fallbackLocation, fallbackTag, maxItems = 8) {
   });
 }
 
+async function fetchOpenAIWithRetry(url, apiKey, payload, maxRetries = 1) {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+
+    if (res.status === 429 && attempt < maxRetries) {
+      const msg = String(data?.error?.message || '');
+      const waitMatch = msg.match(/try again in\s+([\d.]+)s/i);
+      const waitMs = waitMatch ? Math.min(Math.ceil(parseFloat(waitMatch[1]) * 1000) + 400, 10000) : 6000;
+      console.warn(`[OPENAI 429] ${waitMs}ms beklenip tekrar deneniyor...`);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      continue;
+    }
+
+    if (!res.ok) {
+      throw new Error(data.error?.message || `OpenAI hatası (${res.status})`);
+    }
+    return data;
+  }
+}
+
 async function callProviderJson({ provider, apiKey, model, prompt }) {
   if (provider === 'gemini') {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
@@ -448,7 +451,11 @@ async function callProviderJson({ provider, apiKey, model, prompt }) {
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
       body: JSON.stringify({
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.1, responseMimeType: 'application/json' }
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: 'application/json',
+          thinkingConfig: { thinkingBudget: 0 }
+        }
       })
     });
     const data = await res.json();
@@ -457,17 +464,12 @@ async function callProviderJson({ provider, apiKey, model, prompt }) {
   }
 
   if (provider === 'openai') {
-    const res = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify({
-        model,
-        response_format: { type: 'json_object' },
-        messages: [{ role: 'user', content: prompt }]
-      })
+    const data = await fetchOpenAIWithRetry('https://api.openai.com/v1/chat/completions', apiKey, {
+      model,
+      reasoning_effort: 'low',
+      response_format: { type: 'json_object' },
+      messages: [{ role: 'user', content: prompt }]
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error?.message || `OpenAI JSON hatası (${res.status})`);
     return data.choices?.[0]?.message?.content || '';
   }
 
@@ -481,7 +483,7 @@ async function callProviderJson({ provider, apiKey, model, prompt }) {
       },
       body: JSON.stringify({
         model,
-        max_tokens: 4096,
+        max_tokens: 2400,
         messages: [{ role: 'user', content: prompt }]
       })
     });
@@ -513,15 +515,18 @@ async function callProviderJson({ provider, apiKey, model, prompt }) {
   return data.choices?.[0]?.message?.content || '';
 }
 
-async function runGeminiTwoStep({ apiKey, model, researchPrompt, location, primaryTag, searchMode }) {
+async function runGeminiSinglePass({ apiKey, model, prompt, location, primaryTag }) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
   const searchRes = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
     body: JSON.stringify({
-      contents: [{ role: 'user', parts: [{ text: researchPrompt }] }],
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
       tools: [{ google_search: {} }],
-      generationConfig: { temperature: 0.3 }
+      generationConfig: {
+        temperature: 0.2,
+        thinkingConfig: { thinkingBudget: 0 }
+      }
     })
   });
 
@@ -531,49 +536,59 @@ async function runGeminiTwoStep({ apiKey, model, researchPrompt, location, prima
   }
 
   const candidate = searchData.candidates?.[0];
-  const researchText = (candidate?.content?.parts || []).map((p) => p.text || '').join('\n').trim();
+  const rawText = (candidate?.content?.parts || []).map((p) => p.text || '').join('\n').trim();
   const chunks = candidate?.groundingMetadata?.groundingChunks || [];
+  if (!rawText) throw new Error('Gemini web aramasından yanıt dönmedi.');
+
+  // Doğrudan JSON ayrıştır; yalnızca bozuk gelirse 2. formatlama çağrısına düş
+  try {
+    const parsed = parseJsonSafely(rawText);
+    if (Array.isArray(parsed?.results) && parsed.results.length > 0) {
+      return { parsed, groundingChunks: chunks };
+    }
+  } catch {}
+
   const groundingSources = chunks
     .map((c) => (c.web ? `${c.web.title || 'Kaynak'} (${c.web.uri || ''})` : ''))
     .filter(Boolean);
-
-  if (!researchText) throw new Error('Gemini web aramasından metin yanıtı dönmedi.');
-
-  const formatterPrompt = buildFormatterPrompt({ researchText, groundingSources, location, primaryTag, searchMode });
+  const formatterPrompt = buildFormatterPrompt({ researchText: rawText, groundingSources, location, primaryTag });
   const jsonText = await callProviderJson({ provider: 'gemini', apiKey, model, prompt: formatterPrompt });
-  return { jsonText, groundingChunks: chunks };
+  return { parsed: parseJsonSafely(jsonText), groundingChunks: chunks };
 }
 
-async function runOpenAITwoStep({ apiKey, model, researchPrompt, location, primaryTag, searchMode }) {
-  const searchRes = await fetch('https://api.openai.com/v1/responses', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-    body: JSON.stringify({
-      model,
-      tools: [{ type: 'web_search' }],
-      input: researchPrompt
-    })
+async function runOpenAISinglePass({ apiKey, model, prompt, location, primaryTag }) {
+  const searchData = await fetchOpenAIWithRetry('https://api.openai.com/v1/responses', apiKey, {
+    model,
+    reasoning: { effort: 'low' },
+    tools: [{ type: 'web_search', search_context_size: 'low' }],
+    max_output_tokens: 1800,
+    input: prompt
   });
 
-  const searchData = await searchRes.json();
-  if (!searchRes.ok) {
-    throw new Error(searchData.error?.message || `OpenAI arama hatası (${searchRes.status})`);
-  }
-
-  let researchText = searchData.output_text || '';
-  if (!researchText) {
+  let rawText = searchData.output_text || '';
+  if (!rawText) {
     const chunks = [];
     for (const item of searchData.output || []) {
       for (const part of item.content || []) {
         if (part.text) chunks.push(part.text);
       }
     }
-    researchText = chunks.join('\n').trim();
+    rawText = chunks.join('\n').trim();
   }
 
-  const formatterPrompt = buildFormatterPrompt({ researchText, groundingSources: [], location, primaryTag, searchMode });
+  if (!rawText) throw new Error('OpenAI web aramasından yanıt dönmedi.');
+
+  // Doğrudan JSON ayrıştır; yalnızca bozuk gelirse 2. formatlama çağrısına düş
+  try {
+    const parsed = parseJsonSafely(rawText);
+    if (Array.isArray(parsed?.results) && parsed.results.length > 0) {
+      return { parsed, groundingChunks: [] };
+    }
+  } catch {}
+
+  const formatterPrompt = buildFormatterPrompt({ researchText: rawText, groundingSources: [], location, primaryTag });
   const jsonText = await callProviderJson({ provider: 'openai', apiKey, model, prompt: formatterPrompt });
-  return { jsonText, groundingChunks: [] };
+  return { parsed: parseJsonSafely(jsonText), groundingChunks: [] };
 }
 
 function attachFallbackWebsites(results, groundingChunks = []) {
@@ -592,118 +607,6 @@ function attachFallbackWebsites(results, groundingChunks = []) {
     const matchedDomain = domains.find((d) => nameTokens.some((tok) => d.title.includes(tok)));
     return matchedDomain ? { ...item, website: matchedDomain.url } : item;
   });
-}
-
-async function searchMockProviders({ keywords = '', location = '', cleanTags = [] }) {
-  const primaryTag = cleanTags[0] || 'Genel Teknik Servis';
-  const cleanLocation = location.trim() || 'Belirtilen Bölge';
-  const shortKeyword = keywords.trim().slice(0, 60) || primaryTag;
-
-  await new Promise((resolve) => setTimeout(resolve, 350));
-
-  const nearestResults = [
-    {
-      name: `${cleanLocation} Merkez ${primaryTag}`,
-      phone: '',
-      landline: '0212 000 01 01',
-      email: 'info@merkezservis.example.com',
-      website: 'https://merkezservis.example.com',
-      location: cleanLocation,
-      matchedTag: primaryTag,
-      source: 'MOCK_AGENT',
-      reason: `Konuma (${cleanLocation}) en yakın işletme; sabit hat ve e-posta mevcut.`,
-      group: 'nearest'
-    },
-    {
-      name: `${cleanLocation} Teknik ${primaryTag}`,
-      phone: '0532 000 01 02',
-      landline: '0216 000 01 02',
-      email: 'iletisim@teknikservis.example.com',
-      website: 'https://teknikservis.example.com',
-      location: cleanLocation,
-      matchedTag: primaryTag,
-      source: 'MOCK_AGENT',
-      reason: `"${shortKeyword}" talebine tam ilçe eşleşmesi.`,
-      group: 'nearest'
-    },
-    {
-      name: `Kurumsal ${primaryTag} Çözümleri`,
-      phone: '',
-      landline: '0850 000 01 03',
-      email: 'destek@kurumsalc.example.com',
-      website: 'https://kurumsalc.example.com',
-      location: cleanLocation,
-      matchedTag: cleanTags[1] || primaryTag,
-      source: 'MOCK_AGENT',
-      reason: 'Aynı bölgede kurumsal çağrı hattı ve e-posta kaydı var.',
-      group: 'nearest'
-    },
-    {
-      name: `${cleanLocation} Uzman Atölye`,
-      phone: '',
-      landline: '',
-      email: 'randevu@uzmanatolye.example.com',
-      website: 'https://uzmanatolye.example.com',
-      location: cleanLocation,
-      matchedTag: primaryTag,
-      source: 'MOCK_AGENT',
-      reason: 'En yakın bölgede e-posta ile ulaşılabilir işletme.',
-      group: 'nearest'
-    }
-  ];
-
-  const mobileResults = [
-    {
-      name: `Hızlı Müdahale ${primaryTag} Ekibi`,
-      phone: '0533 000 02 01',
-      landline: '0216 000 02 01',
-      email: 'destek@hizlimudahale.example.com',
-      website: 'https://hizlimudahale.example.com',
-      location: `${cleanLocation} Çevresi`,
-      matchedTag: cleanTags[1] || primaryTag,
-      source: 'MOCK_AGENT',
-      reason: 'Doğrulanmış cep telefonu ile doğrudan SMS / WhatsApp ulaşılabilir.',
-      group: 'mobile'
-    },
-    {
-      name: `ProTeknik ${primaryTag} & Onarım`,
-      phone: '0542 000 02 02',
-      landline: '0212 000 02 02',
-      email: 'iletisim@proteknik.example.com',
-      website: 'https://proteknik.example.com',
-      location: cleanLocation,
-      matchedTag: primaryTag,
-      source: 'MOCK_AGENT',
-      reason: 'GSM hattı ve web iletişim bilgileri doğrulandı.',
-      group: 'mobile'
-    },
-    {
-      name: `7/24 ${cleanLocation} Mobil Usta`,
-      phone: '0555 000 02 03',
-      landline: '',
-      email: 'usta@mobil724.example.com',
-      website: 'https://mobil724.example.com',
-      location: cleanLocation,
-      matchedTag: primaryTag,
-      source: 'MOCK_AGENT',
-      reason: 'Bölgede mobil hat üzerinden anında dönüş yapan ekip.',
-      group: 'mobile'
-    },
-    {
-      name: `Anadolu ${primaryTag} Servisi`,
-      phone: '0530 000 02 04',
-      landline: '0216 000 02 04',
-      email: '',
-      website: 'https://anadoluservis.example.com',
-      location: `${cleanLocation} Yakını`,
-      matchedTag: primaryTag,
-      source: 'MOCK_AGENT',
-      reason: 'Yakın çevrede aktif cep telefonlu servis kaydı.',
-      group: 'mobile'
-    }
-  ];
-
-  return { nearestResults, mobileResults };
 }
 
 const LOC_IGNORE_TOKENS = new Set([
@@ -772,54 +675,41 @@ function sortByProximity(list = [], requestedLocation = '') {
     .map((entry) => entry.item);
 }
 
-const PORTAL_DOMAIN_BLACKLIST = [
-  'sahibinden.com', 'hepsiemlak.com', 'emlakjet.com', 'zingat.com',
-  'armut.com', 'sikayetvar.com', 'wikipedia.org', 'trendyol.com',
-  'hepsiburada.com', 'n11.com'
-];
+async function searchProvidersByRequest({ keywords = '', location = '', tags = [], apiKey = '' }) {
+  const startedAt = Date.now();
+  const cleanTags = normalizeTags(tags);
+  const primaryTag = cleanTags[0] || 'Genel';
+  const resolvedKey = resolveAdminApiKey(apiKey);
+  const detected = detectProviderFromKey(resolvedKey);
 
-function isAggregatorPortal(item = {}) {
-  const urlAndSource = trLower(`${item.website || ''} ${item.source || ''}`);
-  const nameLower = trLower(item.name || '');
-  return PORTAL_DOMAIN_BLACKLIST.some((domain) => {
-    const brand = domain.split('.')[0];
-    return urlAndSource.includes(domain) || nameLower === brand || nameLower.includes(domain);
-  });
-}
+  if (detected.provider === 'none') {
+    throw new Error('WOZ AI araması için Admin Paneli → Ayarlar sekmesinden geçerli bir API anahtarı (Gemini AIza... veya OpenAI sk-proj-...) girip kaydedin.');
+  }
 
-async function runLiveSearchPass({
-  detected,
-  resolvedKey,
-  keywords,
-  location,
-  cleanTags,
-  primaryTag,
-  searchMode = 'nearest',
-  excludeNames = []
-}) {
-  const researchPrompt = buildResearchPrompt({ keywords, location, cleanTags, searchMode, excludeNames });
-  let jsonText = '';
+  console.log(`[AGENT SEARCH] provider=${detected.provider} model=${detected.model} loc="${location}" kw="${String(keywords).slice(0, 50)}"`);
+
+  const prompt = buildSinglePassPrompt({ keywords, location, cleanTags });
+  let parsed = null;
   let groundingChunks = [];
 
   if (detected.provider === 'gemini') {
-    const out = await runGeminiTwoStep({ apiKey: resolvedKey, model: detected.model, researchPrompt, location, primaryTag, searchMode });
-    jsonText = out.jsonText;
+    const out = await runGeminiSinglePass({ apiKey: resolvedKey, model: detected.model, prompt, location, primaryTag });
+    parsed = out.parsed;
     groundingChunks = out.groundingChunks;
   } else if (detected.provider === 'openai') {
-    const out = await runOpenAITwoStep({ apiKey: resolvedKey, model: detected.model, researchPrompt, location, primaryTag, searchMode });
-    jsonText = out.jsonText;
+    const out = await runOpenAISinglePass({ apiKey: resolvedKey, model: detected.model, prompt, location, primaryTag });
+    parsed = out.parsed;
     groundingChunks = out.groundingChunks;
   } else {
-    const prompt = buildFormatterPrompt({ researchText: researchPrompt, groundingSources: [], location, primaryTag, searchMode });
-    jsonText = await callProviderJson({ provider: detected.provider, apiKey: resolvedKey, model: detected.model, prompt });
+    const jsonText = await callProviderJson({ provider: detected.provider, apiKey: resolvedKey, model: detected.model, prompt });
+    parsed = parseJsonSafely(jsonText);
   }
 
-  const parsed = parseJsonSafely(jsonText);
-  const baseResults = attachFallbackWebsites(normalizeResults(parsed, location, primaryTag, 8), groundingChunks);
-  const enrichedSettled = await Promise.allSettled(baseResults.map((item) => enrichCandidateContacts(item)));
+  const baseResults = attachFallbackWebsites(normalizeResults(parsed, location, primaryTag, 10), groundingChunks)
+    .filter((item) => !isAggregatorPortal(item));
 
-  return enrichedSettled
-    .map((res, idx) => (res.status === 'fulfilled' ? res.value : baseResults[idx]))
+  const enriched = await enrichCandidatesWithBudget(baseResults, 2200);
+  const cleaned = enriched
     .filter((item) => !isAggregatorPortal(item))
     .map((item) => ({
       ...item,
@@ -827,63 +717,36 @@ async function runLiveSearchPass({
       landline: formatLandlinePhone(item.landline),
       email: cleanOptionalEmail(item.email),
       website: normalizeWebsiteUrl(item.website)
-    }));
-}
+    }))
+    .filter(hasAnyContact);
 
-async function searchProvidersByRequest({ keywords = '', location = '', tags = [], apiKey = '' }) {
-  const cleanTags = normalizeTags(tags);
-  const primaryTag = cleanTags[0] || 'Genel';
-  // WOZ ekranı yalnızca önyüzden gönderilen API anahtarını kullanır (Railway ENV'ye düşmez)
-  const resolvedKey = String(apiKey || '').trim();
-  const detected = detectProviderFromKey(resolvedKey);
+  const validPool = sortByProximity(dedupeCandidates(cleaned), location);
 
-  console.log(`[AGENT SEARCH] provider=${detected.provider} loc="${location}" tags=[${cleanTags.join(',')}] kw="${String(keywords).slice(0, 50)}"`);
+  // Üst Bölüm: Lokasyona en yakın 4 aday (cep, sabit hat veya e-posta yeterli)
+  const nearestResults = validPool.slice(0, 4).map((item) => ({ ...item, group: 'nearest' }));
 
-if (detected.provider === 'mock') {
-    throw new Error('WOZ canlı araması için Admin → Ayarlar sekmesinden geçerli bir API anahtarı (Gemini AIza... veya OpenAI sk-proj-...) girip kaydedin.');
-  }
-
-  const nearestRaw = await runLiveSearchPass({
-    detected, resolvedKey, keywords, location, cleanTags, primaryTag, searchMode: 'nearest'
-  });
-
-  const validNearestPool = sortByProximity(dedupeCandidates(nearestRaw.filter(hasAnyContact)), location);
-  const nearestResults = validNearestPool.slice(0, 4).map((item) => ({ ...item, group: 'nearest' }));
-
-  let mobilePool = validNearestPool.slice(4).filter((item) => isValidMobilePhone(item.phone));
-
-  if (mobilePool.length < 4) {
-    try {
-      const mobilePass = await runLiveSearchPass({
-        detected,
-        resolvedKey,
-        keywords,
-        location,
-        cleanTags,
-        primaryTag,
-        searchMode: 'mobile',
-        excludeNames: nearestResults.map((x) => x.name)
-      });
-      mobilePool = [...mobilePool, ...mobilePass.filter((item) => isValidMobilePhone(item.phone))];
-    } catch (mobileErr) {
-      console.warn('[AGENT SEARCH MOBILE PASS WARNING]:', mobileErr.message);
-    }
-  }
-
-  const mobileResults = sortByProximity(dedupeCandidates(mobilePool, nearestResults), location)
+  // Alt Bölüm: Üstteki 4'te yer almayan, doğrulanmış cep telefonu (05xx) olan adaylar
+  const mobileResults = dedupeCandidates(
+    validPool.slice(4).filter((item) => isValidMobilePhone(item.phone)),
+    nearestResults
+  )
     .slice(0, 4)
     .map((item) => ({ ...item, group: 'mobile' }));
 
   const combined = [...nearestResults, ...mobileResults];
   if (combined.length === 0) {
-    throw new Error('İletişim bilgisi doğrulanabilen sağlayıcı bulunamadı. Lütfen anahtar kelimeyi sadeleştirip tekrar deneyin.');
+    throw new Error('İletişim bilgisi doğrulanabilen yerel işletme bulunamadı. Anahtar kelimeyi veya lokasyonu sadeleştirip tekrar deneyin.');
   }
+
+  const durationMs = Date.now() - startedAt;
+  console.log(`[AGENT SEARCH DONE] ${combined.length} aday (${nearestResults.length} yakın + ${mobileResults.length} GSM) ${durationMs}ms`);
 
   return {
     mode: 'live',
     provider: detected.provider,
     providerLabel: detected.label,
     model: detected.model,
+    durationMs,
     count: combined.length,
     nearestCount: nearestResults.length,
     mobileCount: mobileResults.length,
@@ -894,7 +757,7 @@ if (detected.provider === 'mock') {
 }
 
 // =====================================================================
-// AKILLI ETİKETLEME & YENİ ETİKET ÖNERİSİ (WOZ)
+// AKILLI ETİKETLEME & YENİ ETİKET ÖNERİSİ (WOZ - YALNIZCA ADMIN KEY)
 // =====================================================================
 
 const TR_STOP_WORDS = new Set([
@@ -995,9 +858,9 @@ function buildTaggingPrompt({ keywords, location, existingTags }) {
     existingLines,
     '',
     'GÖREV:',
-    '1) Önce talebi yukarıdaki MEVCUT etiketlerden biri (veya en fazla 2 tanesi) ile anlam olarak eşleştirip eşleştiremeyeceğine bak.',
-    '2) Mevcut etiketlerden uygun olan varsa "matchedTags" dizisine MEVCUT listedeki birebir adını yaz ve "suggestedNewTags" dizisini boş ([]) bırak.',
-    '3) Mevcut etiketlerin HİÇBİRİ bu talebi doğrudan karşılamıyorsa "matchedTags" boş ([]) bırak ve "suggestedNewTags" içine sisteme eklenebilecek 3 adet kısa, genel, Türkçe YENİ kategori etiketi öner (her biri için 3-5 adet küçük harfli eşleşme anahtar kelimesi ekle).',
+    '1) Önce talebi yukarıdaki MEVCUT etiketlerden biri (veya en fazla 2 tanesi) ile anlam olarak eşleştir.',
+    '2) Uygun mevcut etiket varsa "matchedTags" dizisine birebir adını yaz ve "suggestedNewTags" boş ([]) bırak.',
+    '3) Hiçbiri karşılamıyorsa "matchedTags" boş ([]) bırak ve "suggestedNewTags" içine 3 adet kısa Türkçe kategori etiketi öner.',
     '',
     'Sadece geçerli JSON döndür:',
     '{"matchedTags":["MevcutEtiketAdi"],"suggestedNewTags":[{"tag_name":"Yeni Etiket","keywords":["kelime1","kelime2","kelime3"],"reason":"Kısa gerekçe"}]}'
@@ -1025,18 +888,11 @@ async function suggestOrMatchTags({ keywords = '', location = '', existingTags =
     return { mode: 'rule', action: 'matched_existing', matchedTags: ruleMatches, suggestedNewTags: [] };
   }
 
-  const resolvedKey = resolveEnvApiKey(apiKey);
+  const resolvedKey = resolveAdminApiKey(apiKey);
   const detected = detectProviderFromKey(resolvedKey);
 
-  if (detected.provider === 'mock') {
-    return {
-      mode: 'mock',
-      providerLabel: detected.label,
-      model: detected.model,
-      action: 'suggest_new',
-      matchedTags: [],
-      suggestedNewTags: generateMockNewTags(cleanText)
-    };
+  if (detected.provider === 'none') {
+    throw new Error('AI etiket önerisi için Admin Paneli → Ayarlar sekmesinden geçerli bir API anahtarı girip kaydedin.');
   }
 
   const prompt = buildTaggingPrompt({ keywords: cleanText, location, existingTags: normalizedExisting });
@@ -1738,7 +1594,7 @@ async function reviseOfferAndReturnToPool({
 }
 
 // =====================================================================
-// MÜŞTERİ TALEBİ İÇİN AI ETİKET + ANAHTAR KELİME ÖNERİSİ & OTOMATİK KAYIT
+// MÜŞTERİ ETİKET ÖNERİSİ (PASİF - RAILWAY KEY KULLANMAZ) & TAG KAYDI
 // =====================================================================
 
 let resolvedTagsTableName = null;
@@ -1755,129 +1611,11 @@ async function resolveTagsTable() {
   return resolvedTagsTableName;
 }
 
-async function fetchActiveTagsFromDb() {
-  try {
-    const tableName = await resolveTagsTable();
-    const schema = await getTableSchema(tableName);
-    if (schema.size === 0) return [];
-
-    const whereClause = schema.has('is_active') ? 'WHERE is_active IS NOT FALSE' : '';
-    const res = await pool.query(`SELECT * FROM ${tableName} ${whereClause} ORDER BY id ASC`);
-    return res.rows
-      .map((row) => ({
-        id: row.id,
-        tag_name: String(row.tag_name || row.name || '').replace(/^#/, '').trim(),
-        keywords: toSafeArray(row.keywords)
-      }))
-      .filter((t) => t.tag_name && !/^genel[_\s-]*bildirim$/i.test(t.tag_name));
-  } catch (err) {
-    console.warn('[CUSTOMER TAGS] DB etiket okuma uyarısı:', err.message);
-    return [];
-  }
-}
-
-function buildCustomerTagPrompt({ rawText, location, existingTags }) {
-  const existingLines = existingTags.length
-    ? existingTags.map((t) => `- ${t.tag_name} (anahtar kelimeler: ${(t.keywords || []).join(', ') || '-'})`).join('\n')
-    : '(Henüz kayıtlı etiket yok)';
-
-  return [
-    'Sen Türkiye hizmet ve ilan pazaryeri için akıllı etiket (tag) ve anahtar kelime üreticisisin.',
-    `Müşteri Talep Metni: "${rawText}"`,
-    location ? `Lokasyon: "${location}"` : '',
-    '',
-    'Sistemdeki MEVCUT Etiketler:',
-    existingLines,
-    '',
-    'KURALLAR:',
-    '1) Asla "GENEL_BILDIRIM" veya "Genel Bildirim" gibi genel/anlamsız bir etiket üretme.',
-    '2) Önce talebin anlamını tam karşılayan mevcut etiket varsa onu "suggestions" içine "isExisting": true ile ekle.',
-    '3) Mevcut etiketler tam karşılamıyorsa (ör. "Kiralık Ev" için emlak/kiralık etiketi yoksa), talebi en doğru tanımlayan 3 adet net Türkçe etiket ve her biri için 4-6 adet arama/eşleşme anahtar kelimesi (küçük harf) üret ("isExisting": false).',
-    '4) Örnek: Talep "Kiralık Ev" ise -> tag_name: "Kiralık Ev", keywords: ["kiralık ev", "kiralık daire", "ev kiralama", "emlak", "emlakçı"].',
-    '',
-    'Sadece geçerli JSON döndür:',
-    '{"suggestions":[{"tag_name":"Etiket Adı","keywords":["kelime1","kelime2","kelime3","kelime4"],"isExisting":false,"reason":"Kısa açıklama"}]}'
-  ].filter(Boolean).join('\n');
-}
-
-async function suggestCustomerRequestTags({ rawText = '', location = '', apiKey = '' }) {
-  const cleanText = String(rawText || '').trim();
-  if (cleanText.length < 2) {
-    return { mode: 'empty', suggestions: [] };
-  }
-
-  const existingTags = await fetchActiveTagsFromDb();
-  const existingMap = new Map(existingTags.map((t) => [trLower(t.tag_name), t]));
-
-  const ruleMatchedNames = matchExistingTagsByRules(cleanText, existingTags);
-  const ruleSuggestions = ruleMatchedNames.map((name) => {
-    const found = existingMap.get(trLower(name));
-    return {
-      tag_name: found?.tag_name || name,
-      keywords: found?.keywords?.length ? found.keywords : [trLower(name)],
-      isExisting: true,
-      reason: 'Sistemdeki mevcut etiketle eşleşti'
-    };
-  });
-
-// Müşteri ekranı yalnızca Railway ortam değişkenindeki API anahtarını kullanır
-  const resolvedKey = resolveEnvApiKey('');
-  const detected = detectProviderFromKey(resolvedKey);
-
-  if (detected.provider === 'mock') {
-    const mockNew = ruleSuggestions.length >= 2
-      ? []
-      : generateMockNewTags(cleanText).map((s) => ({ ...s, isExisting: false }));
-
-    return {
-      mode: 'mock',
-      providerLabel: detected.label,
-      model: detected.model,
-      suggestions: [...ruleSuggestions, ...mockNew].slice(0, 4)
-    };
-  }
-
-  const prompt = buildCustomerTagPrompt({ rawText: cleanText, location, existingTags });
-  const rawJson = await callProviderJson({ provider: detected.provider, apiKey: resolvedKey, model: detected.model, prompt });
-  const parsed = parseJsonSafely(rawJson);
-  const aiRawList = Array.isArray(parsed?.suggestions) ? parsed.suggestions : [];
-
-  const normalizedAi = aiRawList
-    .map((item) => {
-      const tagName = String(item?.tag_name || item?.name || '').replace(/^#/, '').trim();
-      if (!tagName || /^genel[_\s-]*bildirim$/i.test(tagName)) return null;
-      const existingObj = existingMap.get(trLower(tagName));
-      const aiKws = cleanStringArray(item?.keywords || []);
-      const mergedKws = existingObj
-        ? cleanStringArray([...existingObj.keywords, ...aiKws, tagName]).slice(0, 12)
-        : (aiKws.length ? cleanStringArray([tagName, ...aiKws]).slice(0, 8) : [trLower(tagName)]);
-
-      return {
-        tag_name: existingObj ? existingObj.tag_name : tagName,
-        keywords: mergedKws,
-        isExisting: Boolean(existingObj),
-        reason: String(item?.reason || (existingObj ? 'Mevcut etiket eşleşmesi' : 'AI tarafından önerildi')).trim()
-      };
-    })
-    .filter(Boolean);
-
-  const seen = new Set();
-  const finalSuggestions = [];
-  for (const item of [...ruleSuggestions, ...normalizedAi]) {
-    const key = trLower(item.tag_name);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    finalSuggestions.push(item);
-    if (finalSuggestions.length >= 4) break;
-  }
-
+async function suggestCustomerRequestTags() {
   return {
-    mode: 'live',
-    providerLabel: detected.label,
-    model: detected.model,
-    suggestions: finalSuggestions.length
-      ? finalSuggestions
-      : generateMockNewTags(cleanText).map((s) => ({ ...s, isExisting: false }))
+    mode: 'disabled',
+    suggestions: [],
+    message: 'Müşteri tarafı AI etiket önerisi pasif durumda; Railway API key kullanımı kapalı.'
   };
 }
 
@@ -1928,7 +1666,6 @@ async function confirmAndSaveTag({ tag_name, keywords = [] }) {
     cols.map((c) => record[c])
   );
 
-  console.log(`[CUSTOMER TAG SAVED] #${cleanName} -> ${tableName} (keywords: ${cleanKws.join(', ')})`);
   return { status: 'CREATED', tag: insRes.rows[0] };
 }
 
