@@ -21,6 +21,15 @@ import { UniversalMapController, SharedMapClickHandler } from '../../components/
 import CustomListsManager from '../../components/common/CustomListsManager';
 import CustomerTagSuggester from '../../components/common/CustomerTagSuggester';
 
+// --- ÖZELLİK ANAHTARLARI (FEATURE FLAGS) ---
+// Yapı korunur; ileride açmak için ilgili alanı true yapmanız yeterlidir.
+const CUSTOMER_FEATURES = {
+  ENABLE_AI_SUGGESTER: false,   // Talep yazarken AI etiket/anahtar kelime önerisi
+  ENABLE_DISAMBIGUATION: false, // Gönderim öncesi netleştirme (disambiguate) adımı
+  ENABLE_TAGS_UI: false,        // Form, başarı ekranı ve talep kartlarında etiket gösterimi
+  ENABLE_REVIEWS_UI: false      // Yıldız puanları, geçmiş yorumlar ve tamamlanan iş değerlendirmesi
+};
+
 class SafeDashboardBoundary extends Component {
   constructor(props) {
     super(props);
@@ -172,10 +181,14 @@ function CustomerDashboardContent() {
     setActionLoadingKey(actionKey);
 
     setQueryText(pastReq.raw_text || '');
-    const pastTags = safeArray(pastReq.tags)
-      .map(t => String(t || '').replace(/^#/, '').trim())
-      .filter(t => t && !/^genel[_\s-]*bildirim$/i.test(t));
-    setSelectedTags(pastTags);
+    if (CUSTOMER_FEATURES.ENABLE_TAGS_UI) {
+      const pastTags = safeArray(pastReq.tags)
+        .map(t => String(t || '').replace(/^#/, '').trim())
+        .filter(t => t && !/^genel[_\s-]*bildirim$/i.test(t));
+      setSelectedTags(pastTags);
+    } else {
+      setSelectedTags([]);
+    }
     setSelectedKeywords([]);
 
     if (pastReq.request_type) setRequestType(pastReq.request_type);
@@ -391,20 +404,24 @@ function CustomerDashboardContent() {
     try {
       const response = await axios.post(`${API_BASE}/requests`, { 
         rawText: queryText, 
-        disambiguationChoice, 
+        disambiguationChoice: CUSTOMER_FEATURES.ENABLE_DISAMBIGUATION ? disambiguationChoice : null, 
         contactValue: flaggedContactValue, 
         preferredChannel: channelString, 
         location: backendLocation, 
         isUrgent, 
         deadlineDatetime: deadlineDatetimeISO, 
         requestType,
-        tags: selectedTags,
-        keywords: selectedKeywords
+        tags: CUSTOMER_FEATURES.ENABLE_TAGS_UI ? selectedTags : [],
+        keywords: CUSTOMER_FEATURES.ENABLE_TAGS_UI ? selectedKeywords : []
       });
       
       if (response.data && response.data.status === 'success') {
         setSuccessMessage('Talebiniz başarıyla alındı! Eşleştirme başlıyor...');
-        setSuccessTags(response.data.detectedTags?.length ? response.data.detectedTags : selectedTags);
+        if (CUSTOMER_FEATURES.ENABLE_TAGS_UI) {
+          setSuccessTags(response.data.detectedTags?.length ? response.data.detectedTags : selectedTags);
+        } else {
+          setSuccessTags([]);
+        }
         setIsActiveCustomerRequestsOpen(true);
 
         setQueryText(''); 
@@ -440,14 +457,35 @@ function CustomerDashboardContent() {
   };
 
   const handleCustomerCombinedSubmit = async (e) => {
-    e.preventDefault(); if (!queryText.trim()) return;
-    if (preferredChannels.includes('EMAIL') && !contactEmail.trim()) { setIsDetailsCollapsed(false); setTimeout(() => emailInputRef.current?.focus(), 100); return; }
-    setLoading(true); setErrorMessage('');
+    e.preventDefault();
+    if (!queryText.trim()) return;
+    if (preferredChannels.includes('EMAIL') && !contactEmail.trim()) {
+      setIsDetailsCollapsed(false);
+      setTimeout(() => emailInputRef.current?.focus(), 100);
+      return;
+    }
+
+    setLoading(true);
+    setErrorMessage('');
+
+    // Netleştirme (disambiguation) pasifse serbest metin doğrudan gönderilir
+    if (!CUSTOMER_FEATURES.ENABLE_DISAMBIGUATION) {
+      await submitFinalRequest(null);
+      return;
+    }
+
     try {
       const response = await axios.post(`${API_BASE}/disambiguate`, { queryText: queryText.trim() });
-      if (response?.data?.status === 'ambiguous') { setDisambiguationData(response.data); setStep('DISAMBIGUATE'); setLoading(false); } 
-      else await submitFinalRequest(null);
-    } catch { await submitFinalRequest(null); }
+      if (response?.data?.status === 'ambiguous') {
+        setDisambiguationData(response.data);
+        setStep('DISAMBIGUATE');
+        setLoading(false);
+      } else {
+        await submitFinalRequest(null);
+      }
+    } catch {
+      await submitFinalRequest(null);
+    }
   };
 
   const handleStatusChange = async (requestId, newStatus, key) => { 
@@ -457,7 +495,7 @@ function CustomerDashboardContent() {
       await axios.post(`${API_BASE}/requests/${Number(requestId)}/status`, { newStatus }); 
       showActionFeedback(actionKey, 'success', newStatus === 'ACCEPTED' ? 'Onaylandı' : 'Tamamlandı');
       
-      if (newStatus === 'COMPLETED') {
+      if (newStatus === 'COMPLETED' && CUSTOMER_FEATURES.ENABLE_REVIEWS_UI) {
         setReviewFlowMap(prev => ({ ...prev, [requestId]: 'QUESTION' }));
       }
       
@@ -524,6 +562,7 @@ function CustomerDashboardContent() {
   };
 
   const handleSendReview = async (requestId, reviewerType, isSkip = false) => { 
+    if (!CUSTOMER_FEATURES.ENABLE_REVIEWS_UI) return;
     const actionKey = `review_${requestId}`;
     setActionLoadingKey(actionKey);
     try { 
@@ -577,27 +616,36 @@ function CustomerDashboardContent() {
   };
 
   const activeCustomerRequests = useMemo(() => safeArray(myCustomerRequests).filter(r => r && ['POOL', 'MATCHED', 'ACCEPTED', 'PROVIDER_COMPLETED', 'MANUAL_INTERVENTION', 'PENDING', 'PROVIDER_SKIPPED'].includes(safeUpper(r?.status))), [myCustomerRequests]);
-  const pendingReviewCustomerRequests = useMemo(() => safeArray(myCustomerRequests).filter(r => {
-    if (!r || safeUpper(r?.status) !== 'COMPLETED') return false;
-    const isReviewedInDb = r.has_customer_review === true || r.customer_rating !== null;
-    const isReviewedInLocal = Boolean(reviewedRequestsMap[`${r.id}_CUSTOMER`]);
-    return !isReviewedInDb && !isReviewedInLocal;
-  }), [myCustomerRequests, reviewedRequestsMap]);
+
+  const pendingReviewCustomerRequests = useMemo(() => {
+    if (!CUSTOMER_FEATURES.ENABLE_REVIEWS_UI) return [];
+    return safeArray(myCustomerRequests).filter(r => {
+      if (!r || safeUpper(r?.status) !== 'COMPLETED') return false;
+      const isReviewedInDb = r.has_customer_review === true || r.customer_rating !== null;
+      const isReviewedInLocal = Boolean(reviewedRequestsMap[`${r.id}_CUSTOMER`]);
+      return !isReviewedInDb && !isReviewedInLocal;
+    });
+  }, [myCustomerRequests, reviewedRequestsMap]);
+
   const pastCustomerRequests = useMemo(() => safeArray(myCustomerRequests).filter(r => {
     if (!r) return false;
     const status = safeUpper(r?.status);
     if (status === 'CANCELLED') return true;
     if (status === 'COMPLETED') {
+      if (!CUSTOMER_FEATURES.ENABLE_REVIEWS_UI) return true;
       const isReviewed = r.has_customer_review === true || r.customer_rating !== null || Boolean(reviewedRequestsMap[`${r.id}_CUSTOMER`]);
       return isReviewed;
     }
     return false;
   }), [myCustomerRequests, reviewedRequestsMap]);
+
   const filteredPastCustomerRequests = useMemo(() => safeArray(pastCustomerRequests).filter(req => { const q = safeLower(searchCustomerHistoryText).trim(); if (!q) return true; return safeLower(req?.raw_text).includes(q) || safeLower(req?.provider_name).includes(q) || safeLower(req?.status).includes(q); }), [pastCustomerRequests, searchCustomerHistoryText]);
 
   const autoSkipTimersRef = useRef({});
 
   useEffect(() => {
+    if (!CUSTOMER_FEATURES.ENABLE_REVIEWS_UI) return;
+
     pendingReviewCustomerRequests.forEach((req) => {
       const flowState = reviewFlowMap[req.id] || 'QUESTION';
       if (flowState === 'QUESTION' && !autoSkipTimersRef.current[req.id]) {
@@ -628,7 +676,7 @@ function CustomerDashboardContent() {
         <h2 className="text-xl font-extrabold text-neutral-950 flex items-center gap-2">
           <span>Müşteri Paneli</span>
           <span className="text-[10px] font-mono bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full font-bold">
-            v2.9.3-AI-TAGS
+            v2.9.4-FREE-TEXT
           </span>
         </h2>
         <div className="flex items-center gap-1 bg-neutral-100 p-1 rounded-xl border text-xs font-semibold">
@@ -646,7 +694,7 @@ function CustomerDashboardContent() {
             <p className="text-sm font-bold">{successMessage}</p>
           </div>
           
-          {successTags && successTags.length > 0 && (
+          {CUSTOMER_FEATURES.ENABLE_TAGS_UI && successTags && successTags.length > 0 && (
             <div className="pt-3 border-t border-emerald-100">
               <span className="text-[11px] font-bold text-emerald-600/80 uppercase tracking-wider mb-2 block">
                 Sistemin Yakaladığı Etiketler:
@@ -704,14 +752,16 @@ function CustomerDashboardContent() {
                     </button>
                   </div>
 
-                  {/* AI Kategori & Etiket Önerisi (Railway AI_API_KEY) */}
-                  <CustomerTagSuggester
-                    rawText={queryText}
-                    location={locationValue}
-                    selectedTags={selectedTags}
-                    onChangeSelectedTags={setSelectedTags}
-                    onChangeSelectedKeywords={setSelectedKeywords}
-                  />
+                  {/* AI Kategori & Etiket Önerisi (Yapı korunur, şu an pasif) */}
+                  {CUSTOMER_FEATURES.ENABLE_AI_SUGGESTER && (
+                    <CustomerTagSuggester
+                      rawText={queryText}
+                      location={locationValue}
+                      selectedTags={selectedTags}
+                      onChangeSelectedTags={setSelectedTags}
+                      onChangeSelectedKeywords={setSelectedKeywords}
+                    />
+                  )}
                    
                   <div className="flex flex-wrap items-start gap-4 px-2 pb-3 pt-2 text-[11px] font-mono text-neutral-500">
                     <div className="flex flex-col leading-tight">
@@ -730,7 +780,7 @@ function CustomerDashboardContent() {
                         {requestType === 'TALEP' ? 'Talep' : 'Bildirim'}
                       </span>
 
-                      {selectedTags.map((t) => (
+                      {CUSTOMER_FEATURES.ENABLE_TAGS_UI && selectedTags.map((t) => (
                         <span key={t} className="font-bold px-2 py-0.5 rounded border flex items-center gap-1 bg-blue-50 text-blue-800 border-blue-200">
                           <Tag size={10} />
                           <span>#{t}</span>
@@ -980,7 +1030,7 @@ function CustomerDashboardContent() {
             </div>
           )}
 
-          {step === 'DISAMBIGUATE' && disambiguationData && (
+          {CUSTOMER_FEATURES.ENABLE_DISAMBIGUATION && step === 'DISAMBIGUATE' && disambiguationData && (
             <div className="bg-white rounded-2xl border border-neutral-200 shadow-sm p-6 space-y-4">
               <div className="text-center"><h3 className="font-extrabold text-lg text-neutral-950">Hizmet Amacını Netleştirelim</h3></div>
               <div className="space-y-2">
@@ -1086,7 +1136,7 @@ function CustomerDashboardContent() {
                               </div>
                               <h4 className="text-sm font-bold text-neutral-950 leading-snug mt-1.5">"{req.raw_text}"</h4>
                               
-                              {Array.isArray(req.tags) && req.tags.length > 0 && (
+                              {CUSTOMER_FEATURES.ENABLE_TAGS_UI && Array.isArray(req.tags) && req.tags.length > 0 && (
                                 <div className="flex flex-wrap items-center gap-1.5 mt-2">
                                   {req.tags.map((tagItem, tIdx) => (
                                     <span 
@@ -1209,9 +1259,11 @@ function CustomerDashboardContent() {
                                               {isCurrent && !isSkippedByThis && <span className="text-[9px] bg-emerald-200 text-emerald-900 px-1 py-0.2 rounded font-mono font-bold">AKTİF</span>}
                                             </div>
                                             
-                                            <div className="flex items-center gap-1 text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.2 rounded">
-                                              <Star size={9} fill="#f59e0b" className="text-amber-500" /> {rating} ({qProv.review_count || 0})
-                                            </div>
+                                            {CUSTOMER_FEATURES.ENABLE_REVIEWS_UI && (
+                                              <div className="flex items-center gap-1 text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.2 rounded">
+                                                <Star size={9} fill="#f59e0b" className="text-amber-500" /> {rating} ({qProv.review_count || 0})
+                                              </div>
+                                            )}
 
                                             <div className="flex items-center gap-4 ml-auto sm:ml-2 text-xs font-mono">
                                               <span className="font-extrabold text-emerald-700 flex items-center gap-0.5">
@@ -1273,41 +1325,49 @@ function CustomerDashboardContent() {
 
                                       {isProvExpanded && (
                                         <div className="px-4 pb-3 pt-1 bg-neutral-50/90 border-t border-neutral-100 space-y-2.5 animate-in fade-in duration-200">
-                                          {qProv.provider_description && (
+                                          {qProv.provider_description ? (
                                             <div className="space-y-0.5">
                                               <span className="text-[9px] font-mono uppercase font-bold text-neutral-400 block">Sağlayıcı Açıklaması</span>
                                               <p className="text-xs text-neutral-700 bg-white p-2.5 rounded-lg border border-neutral-200/60 leading-relaxed font-medium">
                                                 "{qProv.provider_description}"
                                               </p>
                                             </div>
+                                          ) : (
+                                            !CUSTOMER_FEATURES.ENABLE_REVIEWS_UI && (
+                                              <div className="text-center text-[10px] text-neutral-400 py-2 italic bg-white border border-neutral-200/60 rounded-lg">
+                                                Sağlayıcı ek açıklama belirtmedi.
+                                              </div>
+                                            )
                                           )}
 
-                                          <div className="space-y-1.5">
-                                            <span className="text-[9px] font-mono uppercase font-bold text-neutral-400 block">Geçmiş Müşteri Değerlendirmeleri</span>
-                                            {safeArray(qProv.reviews).length > 0 ? (
-                                              <div className="space-y-2">
-                                                {qProv.reviews.map((rev, revIdx) => (
-                                                  <div key={revIdx} className="bg-white p-2.5 rounded-lg border border-neutral-200/70 shadow-2xs space-y-1">
-                                                    <div className="flex justify-between items-center">
-                                                      <div className="flex items-center gap-1 text-amber-500">
-                                                        <Star size={10} fill="#f59e0b" /> <span className="font-bold text-[11px]">{Number(parseFloat(rev?.rating || 0).toFixed(1))} / 5.0</span>
+                                          {CUSTOMER_FEATURES.ENABLE_REVIEWS_UI && (
+                                            <div className="space-y-1.5">
+                                              <span className="text-[9px] font-mono uppercase font-bold text-neutral-400 block">Geçmiş Müşteri Değerlendirmeleri</span>
+                                              {safeArray(qProv.reviews).length > 0 ? (
+                                                <div className="space-y-2">
+                                                  {qProv.reviews.map((rev, revIdx) => (
+                                                    <div key={revIdx} className="bg-white p-2.5 rounded-lg border border-neutral-200/70 shadow-2xs space-y-1">
+                                                      <div className="flex justify-between items-center">
+                                                        <div className="flex items-center gap-1 text-amber-500">
+                                                          <Star size={10} fill="#f59e0b" /> <span className="font-bold text-[11px]">{Number(parseFloat(rev?.rating || 0).toFixed(1))} / 5.0</span>
+                                                        </div>
+                                                        <span className="text-[9px] text-neutral-400 font-mono">{safeDateTime(rev?.rating_date)}</span>
                                                       </div>
-                                                      <span className="text-[9px] text-neutral-400 font-mono">{safeDateTime(rev?.rating_date)}</span>
+                                                      {rev?.comment && rev.comment.trim() !== '' && (
+                                                        <p className="text-[11px] text-neutral-700 italic bg-neutral-50 p-1.5 rounded">
+                                                          "{rev.comment}"
+                                                        </p>
+                                                      )}
                                                     </div>
-                                                    {rev?.comment && rev.comment.trim() !== '' && (
-                                                      <p className="text-[11px] text-neutral-700 italic bg-neutral-50 p-1.5 rounded">
-                                                        "{rev.comment}"
-                                                      </p>
-                                                    )}
-                                                  </div>
-                                                ))}
-                                              </div>
-                                            ) : (
-                                              <div className="text-center text-[10px] text-neutral-400 py-2 italic bg-white border border-neutral-200/60 rounded-lg">
-                                                Bu sağlayıcı için henüz geçmiş değerlendirme bulunmuyor.
-                                              </div>
-                                            )}
-                                          </div>
+                                                  ))}
+                                                </div>
+                                              ) : (
+                                                <div className="text-center text-[10px] text-neutral-400 py-2 italic bg-white border border-neutral-200/60 rounded-lg">
+                                                  Bu sağlayıcı için henüz geçmiş değerlendirme bulunmuyor.
+                                                </div>
+                                              )}
+                                            </div>
+                                          )}
                                         </div>
                                       )}
 

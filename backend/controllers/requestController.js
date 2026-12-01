@@ -1,5 +1,9 @@
 const { pool } = require('../config/db');
 
+// --- ÖZELLİK ANAHTARI (FEATURE FLAG) ---
+// Müşteri talep oluştururken otomatik etiketleme (aktif etmek için Railway'de ENABLE_CUSTOMER_AUTO_TAGGING=true yapın)
+const ENABLE_CUSTOMER_AUTO_TAGGING = process.env.ENABLE_CUSTOMER_AUTO_TAGGING === 'true';
+
 // --- MASTER TAKSONOMİ VE AKILLI AI ROUTER MOTORU ---
 let MASTER_TAXONOMY = {};
 let isTaxonomyLoaded = false;
@@ -137,24 +141,25 @@ const createRequest = async (req, res) => {
       tags: incomingRawTags
     } = req.body;
 
-    // 🤖 Otonom AI Router & Bağlam Zenginleştirme
-    const aiAnalysis = performAiAnalysis(rawText);
-
-    // Müşterinin AI önerilerinden seçtiği etiketler varsa öncelikli olarak onları kullan
-    const selectedTags = Array.isArray(incomingRawTags)
-      ? Array.from(
-          new Set(
-            incomingRawTags
-              .map((t) => String(t || '').replace(/^#/, '').trim())
-              .filter((t) => t && !/^genel[_\s-]*bildirim$/i.test(t))
+    // Müşteri tarafında otomatik etiketleme pasifse serbest metin doğrudan boş etiketle kaydedilir
+    let detectedTags = [];
+    if (ENABLE_CUSTOMER_AUTO_TAGGING) {
+      const selectedTags = Array.isArray(incomingRawTags)
+        ? Array.from(
+            new Set(
+              incomingRawTags
+                .map((t) => String(t || '').replace(/^#/, '').trim())
+                .filter((t) => t && !/^genel[_\s-]*bildirim$/i.test(t))
+            )
           )
-        )
-      : [];
+        : [];
 
-    const detectedTags = selectedTags.length > 0
-      ? selectedTags
-      : await autoTagRequest(rawText);
+      detectedTags = selectedTags.length > 0
+        ? selectedTags
+        : await autoTagRequest(rawText);
+    }
 
+    const aiAnalysis = performAiAnalysis(rawText);
     const finalIsUrgent = isUrgent !== undefined ? isUrgent : aiAnalysis.isUrgent;
     const finalRequestType = requestType || aiAnalysis.requestType;
 
@@ -162,7 +167,7 @@ const createRequest = async (req, res) => {
       `INSERT INTO requests (raw_text, disambiguation_choice, contact_value, preferred_channel, location, is_urgent, deadline_datetime, request_type, status, tags) 
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'POOL', $9) 
        RETURNING *;`,
-      [rawText, disambiguationChoice, contactValue, preferredChannel || 'PHONE', location, finalIsUrgent, deadlineDatetime || null, finalRequestType, detectedTags]
+      [rawText, disambiguationChoice || null, contactValue, preferredChannel || 'PHONE', location, finalIsUrgent, deadlineDatetime || null, finalRequestType, detectedTags]
     );
 
     const newRequest = requestRows[0];
@@ -437,7 +442,6 @@ const updateRequestStatus = async (req, res) => {
     const { requestId } = req.params;
     const { newStatus } = req.body;
 
-    // 🤖 Mevcut durumu DB'den çekip State Machine doğrulaması yapalım
     const currentReqRes = await pool.query(`SELECT status FROM requests WHERE id = $1`, [requestId]);
     if (currentReqRes.rows.length === 0) {
       return res.status(404).json({ status: 'error', message: 'Talep bulunamadı.' });
@@ -469,7 +473,7 @@ const updateRequestStatus = async (req, res) => {
       if (newStatus === 'ACCEPTED') {
         await logSms(updatedReq.id, 'USER', updatedReq.contact_value, `Talebiniz sağlayıcı tarafından kabul edildi. İletişime geçilecektir.`);
       } else if (newStatus === 'PROVIDER_COMPLETED') {
-        await logSms(updatedReq.id, 'USER', updatedReq.contact_value, `Sağlayıcı işlemi tamamladığını bildirdi. Lütfen onaylayıp değerlendirin.`);
+        await logSms(updatedReq.id, 'USER', updatedReq.contact_value, `Sağlayıcı işlemi tamamladığını bildirdi. Lütfen onaylayın.`);
       }
     }
 
@@ -706,7 +710,7 @@ const createDirectReorder = async (req, res) => {
       targetDate = new Date(Date.now() + 24 * 60 * 60 * 1000);
     }
 
-    const detectedTags = await autoTagRequest(rawText);
+    const detectedTags = ENABLE_CUSTOMER_AUTO_TAGGING ? await autoTagRequest(rawText) : [];
 
     const insertReqQuery = `
       INSERT INTO requests 
