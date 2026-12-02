@@ -12,7 +12,6 @@ const {
   reviseOfferAndReturnToPool
 } = require('../services/agentSearchService');
 
-// WOZ: En yakın 4 (tel/e-posta) + cep telefonu (05xx) doğrulanmış sağlayıcı araması
 router.post('/search', async (req, res) => {
   try {
     const {
@@ -20,6 +19,8 @@ router.post('/search', async (req, res) => {
       keywords = '',
       location = '',
       tags = [],
+      requireGsm = false,
+      requireEmail = false,
       forceRefresh = false,
       apiKey: bodyKey = ''
     } = req.body || {};
@@ -31,6 +32,8 @@ router.post('/search', async (req, res) => {
       keywords,
       location,
       tags,
+      requireGsm: Boolean(requireGsm),
+      requireEmail: Boolean(requireEmail),
       forceRefresh: Boolean(forceRefresh),
       apiKey
     });
@@ -41,7 +44,6 @@ router.post('/search', async (req, res) => {
   }
 });
 
-// WOZ: Akıllı etiket eşleştirme ve yeni etiket önerisi
 router.post('/suggest-tags', async (req, res) => {
   try {
     const { keywords = '', location = '', existingTags = [], apiKey: bodyKey = '' } = req.body || {};
@@ -51,85 +53,86 @@ router.post('/suggest-tags', async (req, res) => {
     const data = await suggestOrMatchTags({ keywords, location, existingTags, apiKey });
     return res.status(200).json(data);
   } catch (error) {
-    console.error('[AGENT TAG SUGGEST ERROR]:', error.message);
-    return res.status(500).json({ error: error.message || 'Etiket analizi sırasında hata oluştu.' });
+    console.error('[AGENT SUGGEST TAGS ERROR]:', error.message);
+    return res.status(500).json({ error: error.message || 'Etiket önerisi sırasında hata oluştu.' });
   }
 });
 
-// Müşteri ekranı: Railway AI_API_KEY ile talep metnine göre etiket + anahtar kelime önerisi
 router.post('/customer-suggest-tags', async (req, res) => {
   try {
-    const { rawText = '', keywords = '', location = '' } = req.body || {};
-    const data = await suggestCustomerRequestTags({ rawText: rawText || keywords, location });
+    const { rawText = '', location = '', existingTags = [], apiKey: bodyKey = '' } = req.body || {};
+    const headerKey = req.headers['x-ai-api-key'] || '';
+    const apiKey = String(headerKey || bodyKey || '').trim();
+
+    const data = await suggestCustomerRequestTags({ rawText, location, existingTags, apiKey });
     return res.status(200).json(data);
   } catch (error) {
     console.error('[CUSTOMER SUGGEST TAGS ERROR]:', error.message);
-    return res.status(500).json({ error: error.message || 'Etiket önerileri alınamadı.' });
+    return res.status(500).json({ error: error.message || 'Müşteri etiket önerisi sırasında hata oluştu.' });
   }
 });
 
-// Müşteri ekranı: Seçilen etiketi ve anahtar kelimelerini otomatik lookup_tags tablosuna kaydet
 router.post('/confirm-tag', async (req, res) => {
   try {
     const { tag_name, keywords = [] } = req.body || {};
-    const result = await confirmAndSaveTag({ tag_name, keywords });
-    return res.status(200).json({ success: true, ...result });
+    const data = await confirmAndSaveTag({ tag_name, keywords });
+    return res.status(200).json(data);
   } catch (error) {
-    console.error('[CONFIRM TAG ERROR]:', error.message);
     const status = error.statusCode || 500;
+    console.error('[CONFIRM TAG ERROR]:', error.message);
     return res.status(status).json({ error: error.message || 'Etiket kaydedilemedi.' });
   }
 });
 
-// WOZ: Simülasyon SMS/E-posta gönder ve sağlayıcıyı talep anahtar kelimeleriyle kaydet
 router.post('/outreach', async (req, res) => {
   try {
-    const { candidate, request, channels, customMessage } = req.body || {};
-    const result = await saveProviderAndSendOutreach({ candidate, request, channels, customMessage });
-    return res.status(200).json(result);
+    const { candidate = {}, request = {}, channels = ['SMS'], customMessage = '' } = req.body || {};
+    const data = await saveProviderAndSendOutreach({ candidate, request, channels, customMessage });
+    return res.status(200).json(data);
   } catch (error) {
-    console.error('[AGENT OUTREACH ERROR]:', error.message);
     const status = error.statusCode || 500;
-    return res.status(status).json({ error: error.message || 'Mesaj gönderme ve sağlayıcı kaydetme sırasında hata oluştu.' });
+    console.error('[AGENT OUTREACH ERROR]:', error.message);
+    return res.status(status).json({ error: error.message || 'Mesaj gönderimi veya sağlayıcı kaydı başarısız.' });
   }
 });
 
-// Sağlayıcı profil bilgilerini getir
 router.get('/provider-profile', async (req, res) => {
   try {
     const { id, phone } = req.query || {};
-    const provider = await getProviderProfile({ id, phone });
-    return res.status(200).json({ provider });
+    const profile = await getProviderProfile({ id, phone });
+    return res.status(200).json({ success: true, profile });
   } catch (error) {
     const status = error.statusCode || 500;
+    console.error('[GET PROVIDER PROFILE ERROR]:', error.message);
     return res.status(status).json({ error: error.message || 'Sağlayıcı profili alınamadı.' });
   }
 });
 
-// Sağlayıcı kendi anahtar kelimelerini ve profil ayarlarını günceller
 router.put('/provider-profile/:id', async (req, res) => {
   try {
-    const provider = await updateProviderProfile(req.params.id, req.body || {});
-    return res.status(200).json({ success: true, provider });
+    const { id } = req.params;
+    const profile = await updateProviderProfile(id, req.body || {});
+    return res.status(200).json({ success: true, profile });
   } catch (error) {
     const status = error.statusCode || 500;
-    return res.status(status).json({ error: error.message || 'Profil güncellenemedi.' });
+    console.error('[UPDATE PROVIDER PROFILE ERROR]:', error.message);
+    return res.status(status).json({ error: error.message || 'Sağlayıcı profili güncellenemedi.' });
   }
 });
 
-// Sağlayıcı MATCHED aşamasında yeni teklif verir ve talebi POOL statüsüne döndürür
-router.post('/requests/:id/re-bid', async (req, res) => {
+router.post('/revise-offer', async (req, res) => {
   try {
     const {
+      requestId,
       providerId,
       providerBudget,
-      providerCurrency = 'TRY',
+      providerCurrency,
       providerTargetDate,
       providerDescription
     } = req.body || {};
 
     const result = await reviseOfferAndReturnToPool({
-      requestId: req.params.id,
+      requestId,
       providerId,
       providerBudget,
       providerCurrency,
@@ -138,9 +141,9 @@ router.post('/requests/:id/re-bid', async (req, res) => {
     });
     return res.status(200).json(result);
   } catch (error) {
-    console.error('[AGENT RE-BID ERROR]:', error.message);
     const status = error.statusCode || 500;
-    return res.status(status).json({ error: error.message || 'Yeni teklif gönderilemedi.' });
+    console.error('[REVISE OFFER ERROR]:', error.message);
+    return res.status(status).json({ error: error.message || 'Yeni teklif kaydedilemedi.' });
   }
 });
 

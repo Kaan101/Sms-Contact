@@ -190,10 +190,19 @@ function parseJsonSafely(rawText) {
 // HIZLI TEK ÇAĞRI WOZ ARAMASI (KAMU/BELEDİYE + ÖZEL SEKTÖR -> İLK 5)
 // =====================================================================
 
-function buildDirectTop5Prompt({ keywords, location, cleanTags }) {
+function buildDirectTop5Prompt({ keywords, location, cleanTags, requireGsm = false, requireEmail = false }) {
   const locText = location.trim() || 'İstanbul, Türkiye';
   const kwText = keywords.trim() || cleanTags.join(', ') || 'Genel talep';
   const tagLine = cleanTags.length ? `Mevcut Etiketler: ${cleanTags.join(', ')}` : '';
+  const contactFilterLines = [];
+
+  if (requireGsm && requireEmail) {
+    contactFilterLines.push('- ZORUNLU İLETİŞİM KRİTERİ: Listelenen HER muhatapta HEM geçerli Türkiye GSM/cep telefonu (05xx / +90 5xx) HEM DE geçerli e-posta adresi ("email") bulunmalıdır. İkisinden biri eksik olanı listeye alma.');
+  } else if (requireGsm) {
+    contactFilterLines.push('- ZORUNLU İLETİŞİM KRİTERİ: Listelenen HER muhatapta geçerli Türkiye GSM/cep telefonu (05xx / +90 5xx) bulunmalıdır; GSM numarası olmayanı listeye alma.');
+  } else if (requireEmail) {
+    contactFilterLines.push('- ZORUNLU İLETİŞİM KRİTERİ: Listelenen HER muhatapta geçerli e-posta adresi ("email") bulunmalıdır; e-posta adresi olmayanı listeye alma.');
+  }
 
   return [
     `Lokasyon: ${locText}`,
@@ -201,6 +210,7 @@ function buildDirectTop5Prompt({ keywords, location, cleanTags }) {
     tagLine,
     '',
     'Görev: Web aramasıyla bu talebin muhatabı olan EN UYGUN İLK 5 kurum veya yerel işletmeyi, tüm iletişim bilgilerini (cep, sabit tel, kısa hat, e-posta, web) ve bu muhataplara karşılık gelen BÜYÜK HARF kurumsal/sektörel etiketleri ("autoTags") SADECE geçerli JSON olarak döndür.',
+    ...contactFilterLines,
     '- Etiket ("autoTags" ve "matchedTag") Kuralları (BÜYÜK HARF, kısa ve net):',
     '  * Yol, kaldırım, tabela, çöp, park, altyapı gibi belediye işlerinde belediyeler bulunuyorsa -> ["BELEDİYE"]',
     '  * Pazar yeri sorunu, meyve/sebze denetimi, seyyar satıcı, işgaliye gibi durumlarda -> ["BELEDİYE", "ZABITA"]',
@@ -591,9 +601,27 @@ async function autoAssignTagsToRequest({ requestId, tags = [], keywords = '' }) 
   return cleanTags;
 }
 
-async function searchProvidersByRequest({ requestId = null, keywords = '', location = '', tags = [], apiKey = '', forceRefresh = false }) {
+function hasValidGsm(r = {}) {
+  const mobileDigits = String(r.mobile || '').replace(/\D/g, '');
+  if (/^0?5\d{9}$/.test(mobileDigits)) return true;
+  const phoneDigits = String(r.phone || '').replace(/\D/g, '');
+  return /^0?5\d{9}$/.test(phoneDigits);
+}
+
+async function searchProvidersByRequest({
+  requestId = null,
+  keywords = '',
+  location = '',
+  tags = [],
+  requireGsm = false,
+  requireEmail = false,
+  apiKey = '',
+  forceRefresh = false
+}) {
   const startedAt = Date.now();
   const cleanTags = normalizeTags(tags);
+  const wantGsm = Boolean(requireGsm);
+  const wantEmail = Boolean(requireEmail);
   const resolvedKey = resolveAdminApiKey(apiKey);
   const detected = detectProviderFromKey(resolvedKey);
 
@@ -601,7 +629,7 @@ async function searchProvidersByRequest({ requestId = null, keywords = '', locat
     throw new Error('WOZ AI araması için Admin Paneli → Ayarlar sekmesinden geçerli bir API anahtarı (Gemini AIza... veya OpenAI sk-proj-...) girip kaydedin.');
   }
 
-  const cacheKey = `${detected.provider}:${trLower(location)}:${trLower(keywords)}:${trLower(cleanTags.join(','))}`;
+  const cacheKey = `${detected.provider}:${trLower(location)}:${trLower(keywords)}:${trLower(cleanTags.join(','))}:gsm=${wantGsm}:email=${wantEmail}`;
   if (!forceRefresh && searchResultCache.has(cacheKey)) {
     const cached = searchResultCache.get(cacheKey);
     if (Date.now() - cached.savedAt < SEARCH_CACHE_TTL_MS) {
@@ -616,9 +644,15 @@ async function searchProvidersByRequest({ requestId = null, keywords = '', locat
     searchResultCache.delete(cacheKey);
   }
 
-  console.log(`[AGENT SEARCH] provider=${detected.provider} model=${detected.model} loc="${location}" kw="${String(keywords).slice(0, 60)}"`);
+  console.log(`[AGENT SEARCH] provider=${detected.provider} model=${detected.model} loc="${location}" kw="${String(keywords).slice(0, 60)}" gsm=${wantGsm} email=${wantEmail}`);
 
-  const prompt = buildDirectTop5Prompt({ keywords, location, cleanTags });
+  const prompt = buildDirectTop5Prompt({
+    keywords,
+    location,
+    cleanTags,
+    requireGsm: wantGsm,
+    requireEmail: wantEmail
+  });
   const parsed = await runFastProviderSearch({
     provider: detected.provider,
     apiKey: resolvedKey,
@@ -630,7 +664,7 @@ async function searchProvidersByRequest({ requestId = null, keywords = '', locat
   const rawAnalysis = parsed?.analysis || {};
   const rawList = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.results) ? parsed.results : []);
 
-  const provisionalResults = rawList.slice(0, 5).map((item, idx) => {
+  let provisionalResults = rawList.slice(0, 5).map((item, idx) => {
     const contacts = normalizeContactFields(item);
     return {
       name: String(item?.name || `Öneri ${idx + 1}`).trim(),
@@ -646,8 +680,21 @@ async function searchProvidersByRequest({ requestId = null, keywords = '', locat
     };
   });
 
+  if (wantGsm) {
+    provisionalResults = provisionalResults.filter(hasValidGsm);
+  }
+  if (wantEmail) {
+    provisionalResults = provisionalResults.filter((r) => Boolean(cleanEmailText(r.email)));
+  }
+  provisionalResults = provisionalResults.slice(0, 5);
+
   if (provisionalResults.length === 0) {
-    throw new Error('AI bu talep için uygun bir muhatap döndürmedi. Lütfen talep metnini kontrol edip tekrar deneyin.');
+    const filterDesc = [wantGsm ? 'GSM' : '', wantEmail ? 'E-posta' : ''].filter(Boolean).join(' ve ');
+    throw new Error(
+      filterDesc
+        ? `Seçilen filtreye (${filterDesc}) uygun muhatap bulunamadı. Kutuları kaldırıp tekrar deneyin.`
+        : 'AI bu talep için uygun bir muhatap döndürmedi. Lütfen talep metnini kontrol edip tekrar deneyin.'
+    );
   }
 
   const autoTags = deriveDomainAutoTags({

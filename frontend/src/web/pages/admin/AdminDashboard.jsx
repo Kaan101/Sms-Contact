@@ -16,7 +16,7 @@ import { safeArray, safeString, safeLower, getKeywordMetrics, extractAddress, cl
 import ProviderDashboardAkanTalep from './ProviderDashboard_AkanTalep';
 import TrackerDashboardAkanTalep from './TrackerDashboard_AkanTalep';
 
-const APP_VERSION = 'v1.4.8';
+const APP_VERSION = 'v1.4.9';
 const AI_KEY_STORAGE = 'mobool_ai_api_key';
 const MAX_KEYWORD_CHARS = 1000;
 const MAX_KEYWORD_COUNT = 50;
@@ -260,7 +260,7 @@ const MatchedRequestRow = React.memo(({ req, onDelete, localSettings }) => {
   );
 });
 
-// HIZLI İLK 5 MUHATAP ARAMASI + OTOMATİK KURUMSAL/SEKTÖREL ETİKETLEME + CEP/SABİT/HAT/E-POSTA
+// HIZLI İLK 5 MUHATAP ARAMASI + GSM/EMAIL FİLTRE CHECKBOXLARI + OTOMATİK ETİKETLEME
 function WozAgentSearch({ req, activeTags, aiApiKey, messageTemplates, onOutreachSuccess, onViewProvider }) {
   const { API_BASE } = useAuth();
   const [results, setResults] = useState([]);
@@ -269,6 +269,8 @@ function WozAgentSearch({ req, activeTags, aiApiKey, messageTemplates, onOutreac
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [isOpen, setIsOpen] = useState(false);
+  const [requireGsm, setRequireGsm] = useState(false);
+  const [requireEmail, setRequireEmail] = useState(false);
 
   const [drafts, setDrafts] = useState({});
   const [editingIdx, setEditingIdx] = useState(null);
@@ -311,6 +313,8 @@ function WozAgentSearch({ req, activeTags, aiApiKey, messageTemplates, onOutreac
         keywords: req.raw_text || req.keywords || '',
         location: cleanLocation,
         tags: tagsToSend,
+        requireGsm,
+        requireEmail,
         forceRefresh
       };
 
@@ -416,8 +420,8 @@ function WozAgentSearch({ req, activeTags, aiApiKey, messageTemplates, onOutreac
 
   return (
     <div className="pt-2.5 border-t border-neutral-200/80 w-full">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
             onClick={() => handleAgentSearch(false)}
@@ -427,6 +431,26 @@ function WozAgentSearch({ req, activeTags, aiApiKey, messageTemplates, onOutreac
             {loading && <Loader2 size={12} className="animate-spin" />}
             <span>{loading ? 'Ajan Arıyor...' : 'Ajan ile İlk 5 Muhatabı Bul'}</span>
           </button>
+
+          <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-white border border-neutral-200 hover:border-blue-300 rounded-lg text-[11px] font-semibold text-neutral-800 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={requireGsm}
+              onChange={(e) => setRequireGsm(e.target.checked)}
+              className="w-3.5 h-3.5 rounded text-blue-900 cursor-pointer"
+            />
+            <span>GSM</span>
+          </label>
+
+          <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-white border border-neutral-200 hover:border-blue-300 rounded-lg text-[11px] font-semibold text-neutral-800 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={requireEmail}
+              onChange={(e) => setRequireEmail(e.target.checked)}
+              className="w-3.5 h-3.5 rounded text-blue-900 cursor-pointer"
+            />
+            <span>Email</span>
+          </label>
 
           {isOpen && !loading && (
             <button
