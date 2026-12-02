@@ -32,6 +32,8 @@ const DEFAULT_MESSAGE_TEMPLATES = {
     'Hizmet verebilirseniz uygunluk ve teklif/dönüş bilginizi paylaşmanızı rica ederiz.'
 };
 
+const [autoLoggedCount, setAutoLoggedCount] = useState(0);
+
 function fillMessageTemplate(tpl, vars = {}, descOverride = '') {
   const raw = String(tpl || '').trim() || DEFAULT_MESSAGE_TEMPLATES.outreach_sms_template;
   const resolvedDesc = String(descOverride || DEFAULT_MESSAGE_TEMPLATES.outreach_description_template).trim();
@@ -293,6 +295,7 @@ function WozAgentSearch({ req, activeTags, aiApiKey, messageTemplates, onOutreac
     return fillMessageTemplate(smsTpl, vars, filledDesc);
   }, [req.id, req.location, req.raw_text, messageTemplates]);
 
+
   const handleAgentSearch = async (forceRefresh = false) => {
     setLoading(true);
     setError(null);
@@ -300,6 +303,7 @@ function WozAgentSearch({ req, activeTags, aiApiKey, messageTemplates, onOutreac
     setEditingIdx(null);
     setSentStatusByIdx({});
     setCardErrorByIdx({});
+    setAutoLoggedCount(0);
     if (!forceRefresh) setAnalysis(null);
 
     try {
@@ -341,6 +345,9 @@ function WozAgentSearch({ req, activeTags, aiApiKey, messageTemplates, onOutreac
       });
       setDrafts(nextDrafts);
 
+      const gsmLogList = Array.isArray(data.autoGsmLogs) ? data.autoGsmLogs : [];
+      setAutoLoggedCount(gsmLogList.length);
+
       setMeta({
         mode: data.mode || 'live',
         providerLabel: data.providerLabel || 'AI',
@@ -349,7 +356,8 @@ function WozAgentSearch({ req, activeTags, aiApiKey, messageTemplates, onOutreac
         cached: Boolean(data.cached)
       });
 
-      if (Array.isArray(data.autoTags) && data.autoTags.length > 0 && typeof onOutreachSuccess === 'function') {
+      const hasAutoTags = Array.isArray(data.autoTags) && data.autoTags.length > 0;
+      if ((hasAutoTags || gsmLogList.length > 0) && typeof onOutreachSuccess === 'function') {
         onOutreachSuccess();
       }
     } catch (err) {
@@ -357,11 +365,12 @@ function WozAgentSearch({ req, activeTags, aiApiKey, messageTemplates, onOutreac
       setError(msg);
       setResults([]);
       setMeta(null);
+      setAutoLoggedCount(0);
     } finally {
       setLoading(false);
     }
   };
-
+  
   const handleSendOutreach = async (item, idx, channels) => {
     const draft = drafts[idx] || {};
     const actionKey = `${idx}-${channels.join('_')}`;
