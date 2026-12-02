@@ -32,8 +32,6 @@ const DEFAULT_MESSAGE_TEMPLATES = {
     'Hizmet verebilirseniz uygunluk ve teklif/dönüş bilginizi paylaşmanızı rica ederiz.'
 };
 
-const [autoLoggedCount, setAutoLoggedCount] = useState(0);
-
 function fillMessageTemplate(tpl, vars = {}, descOverride = '') {
   const raw = String(tpl || '').trim() || DEFAULT_MESSAGE_TEMPLATES.outreach_sms_template;
   const resolvedDesc = String(descOverride || DEFAULT_MESSAGE_TEMPLATES.outreach_description_template).trim();
@@ -263,7 +261,6 @@ const MatchedRequestRow = React.memo(({ req, onDelete, localSettings }) => {
 });
 
 // HIZLI İLK 5 MUHATAP ARAMASI + GSM/EMAIL FİLTRE CHECKBOXLARI + OTOMATİK ETİKETLEME
- // HIZLI İLK 5 MUHATAP ARAMASI + GSM/EMAIL FİLTRE CHECKBOXLARI + OTOMATİK ETİKETLEME
 function WozAgentSearch({ req, activeTags, aiApiKey, messageTemplates, onOutreachSuccess, onViewProvider }) {
   const { API_BASE } = useAuth();
   const [results, setResults] = useState([]);
