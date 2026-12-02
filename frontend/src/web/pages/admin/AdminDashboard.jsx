@@ -263,6 +263,7 @@ const MatchedRequestRow = React.memo(({ req, onDelete, localSettings }) => {
 });
 
 // HIZLI İLK 5 MUHATAP ARAMASI + GSM/EMAIL FİLTRE CHECKBOXLARI + OTOMATİK ETİKETLEME
+ // HIZLI İLK 5 MUHATAP ARAMASI + GSM/EMAIL FİLTRE CHECKBOXLARI + OTOMATİK ETİKETLEME
 function WozAgentSearch({ req, activeTags, aiApiKey, messageTemplates, onOutreachSuccess, onViewProvider }) {
   const { API_BASE } = useAuth();
   const [results, setResults] = useState([]);
@@ -273,6 +274,7 @@ function WozAgentSearch({ req, activeTags, aiApiKey, messageTemplates, onOutreac
   const [isOpen, setIsOpen] = useState(false);
   const [requireGsm, setRequireGsm] = useState(false);
   const [requireEmail, setRequireEmail] = useState(false);
+  const [autoLoggedCount, setAutoLoggedCount] = useState(0);
 
   const [drafts, setDrafts] = useState({});
   const [editingIdx, setEditingIdx] = useState(null);
@@ -294,7 +296,6 @@ function WozAgentSearch({ req, activeTags, aiApiKey, messageTemplates, onOutreac
     const smsTpl = messageTemplates?.outreach_sms_template || DEFAULT_MESSAGE_TEMPLATES.outreach_sms_template;
     return fillMessageTemplate(smsTpl, vars, filledDesc);
   }, [req.id, req.location, req.raw_text, messageTemplates]);
-
 
   const handleAgentSearch = async (forceRefresh = false) => {
     setLoading(true);
@@ -370,7 +371,7 @@ function WozAgentSearch({ req, activeTags, aiApiKey, messageTemplates, onOutreac
       setLoading(false);
     }
   };
-  
+
   const handleSendOutreach = async (item, idx, channels) => {
     const draft = drafts[idx] || {};
     const actionKey = `${idx}-${channels.join('_')}`;
@@ -487,7 +488,14 @@ function WozAgentSearch({ req, activeTags, aiApiKey, messageTemplates, onOutreac
       {isOpen && (
         <div className="mt-2.5 bg-white border border-neutral-200 rounded-xl p-3 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-neutral-500">
-            <strong className="text-neutral-800">En Uygun İlk {results.length || 5} Seçenek</strong>
+            <div className="flex flex-wrap items-center gap-2">
+              <strong className="text-neutral-800">En Uygun İlk {results.length || 5} Seçenek</strong>
+              {autoLoggedCount > 0 && (
+                <span className="px-2 py-0.5 rounded font-bold border bg-emerald-50 text-emerald-700 border-emerald-200">
+                  {autoLoggedCount} GSM sağlayıcı için SMS logu işlendi
+                </span>
+              )}
+            </div>
             <span className="px-1.5 py-0.5 rounded font-bold border bg-emerald-50 text-emerald-700 border-emerald-200">
               {meta
                 ? `${meta.providerLabel} • ${meta.model}${meta.cached ? ' • Önbellek' : (meta.durationMs ? ` • ${(meta.durationMs / 1000).toFixed(1)}sn` : '')}`
