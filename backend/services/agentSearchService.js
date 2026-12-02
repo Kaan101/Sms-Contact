@@ -608,6 +608,170 @@ function hasValidGsm(r = {}) {
   return /^0?5\d{9}$/.test(phoneDigits);
 }
 
+function extractGsmPhoneForLog(item = {}) {
+  const candidates = [item.mobile, item.phone, item.landline];
+  for (const raw of candidates) {
+    const parsed = formatStandardTurkishNumber(raw);
+    if (parsed.type === 'mobile' && parsed.formatted) {
+      return parsed.formatted;
+    }
+  }
+  return '';
+}
+
+async function insertSimulatedNotificationLog({ requestId, recipient, recipientType, body, status }) {
+  const schema = await getTableSchema('notifications');
+  if (schema.size === 0) return null;
+
+  const record = {};
+  if (schema.has('request_id') && requestId) {
+    const numId = Number(requestId);
+    if (!Number.isNaN(numId)) record.request_id = numId;
+  }
+  if (schema.has('recipient_phone')) record.recipient_phone = String(recipient || '').trim();
+  if (schema.has('recipient_type')) record.recipient_type = recipientType || 'PROVIDER';
+  if (schema.has('channel')) record.channel = recipientType || 'SMS';
+  if (schema.has('message_body')) record.message_body = String(body || '').trim();
+  if (schema.has('sent_status')) record.sent_status = status || 'SIMULATED_SENT';
+
+  const keys = Object.keys(record);
+  if (keys.length === 0) return null;
+
+  const placeholders = keys.map((_, idx) => `$${idx + 1}`).join(', ');
+  const res = await pool.query(
+    `INSERT INTO notifications (${keys.join(', ')}) VALUES (${placeholders}) RETURNING *`,
+    keys.map((k) => record[k])
+  );
+  return res.rows[0] || null;
+}
+
+async function recordAutoOutreachLogs({ requestId = null, keywords = '', location = '', results = [] }) {
+  const list = Array.isArray(results) ? results : [];
+  if (list.length === 0) return [];
+
+  const dbTemplates = await getOutreachTemplatesFromDb();
+  const reqIdText = requestId ? String(requestId).trim() : '-';
+  const locText = String(location || 'bölgeniz').trim();
+  const rawText = String(keywords || 'hizmet talebi').trim();
+
+  const loggedEntries = [];
+
+  for (const item of list) {
+    const providerName = String(item.name || 'Sağlayıcı').trim();
+    const tplVars = {
+      providerName,
+      location: item.location || locText,
+      rawText,
+      requestId: reqIdText,
+      entityType: item.entityType || 'OZEL'
+    };
+
+    const renderedDescription = renderOutreachTemplate(
+      dbTemplates.outreach_description_template,
+      tplVars,
+      ''
+    );
+
+    const gsmPhone = extractGsmPhoneForLog(item);
+    const emailAddr = cleanEmailText(item.email);
+
+    if (gsmPhone) {
+      const filledSms = renderOutreachTemplate(
+        dbTemplates.outreach_sms_template,
+        tplVars,
+        renderedDescription
+      );
+      const smsLogBody = `[SMS GÖNDERİLDİ (SİMÜLASYON) | ${providerName}] ${filledSms}`;
+
+      await sendSmsAdapter({
+        to: gsmPhone,
+        message: filledSms,
+        requestId: reqIdText,
+        providerName
+      });
+
+      const smsRow = await insertSimulatedNotificationLog({
+        requestId,
+        recipient: gsmPhone,
+        recipientType: 'SMS',
+        body: smsLogBody,
+        status: 'SIMULATED_SMS'
+      });
+
+      loggedEntries.push({
+        id: smsRow?.id || null,
+        channel: 'SMS',
+        providerName,
+        recipient: gsmPhone,
+        message: filledSms,
+        status: 'SIMULATED_SMS'
+      });
+
+      const filledWhatsApp = renderOutreachTemplate(
+        dbTemplates.outreach_whatsapp_template,
+        tplVars,
+        renderedDescription
+      );
+      const waLogBody = `[WHATSAPP GÖNDERİLDİ (SİMÜLASYON) | ${providerName}] ${filledWhatsApp}`;
+
+      console.log(`[SIMULATED WHATSAPP] -> ${gsmPhone} (${providerName}) [REQ-${reqIdText}]: ${filledWhatsApp}`);
+
+      const waRow = await insertSimulatedNotificationLog({
+        requestId,
+        recipient: gsmPhone,
+        recipientType: 'WHATSAPP',
+        body: waLogBody,
+        status: 'SIMULATED_WHATSAPP'
+      });
+
+      loggedEntries.push({
+        id: waRow?.id || null,
+        channel: 'WHATSAPP',
+        providerName,
+        recipient: gsmPhone,
+        message: filledWhatsApp,
+        status: 'SIMULATED_WHATSAPP'
+      });
+    }
+
+    if (emailAddr) {
+      const filledEmail = renderOutreachTemplate(
+        dbTemplates.outreach_email_template,
+        tplVars,
+        renderedDescription
+      );
+      const emailLogBody = `[E-POSTA GÖNDERİLDİ (SİMÜLASYON) | ${providerName}] ${filledEmail}`;
+
+      await sendEmailAdapter({
+        to: emailAddr,
+        subject: `Mobool Yeni Talep / Bildirim (#REQ-${reqIdText}) - ${tplVars.location}`,
+        message: filledEmail,
+        requestId: reqIdText,
+        providerName
+      });
+
+      const emailRow = await insertSimulatedNotificationLog({
+        requestId,
+        recipient: emailAddr,
+        recipientType: 'EMAIL',
+        body: emailLogBody,
+        status: 'SIMULATED_EMAIL'
+      });
+
+      loggedEntries.push({
+        id: emailRow?.id || null,
+        channel: 'EMAIL',
+        providerName,
+        recipient: emailAddr,
+        message: filledEmail,
+        status: 'SIMULATED_EMAIL'
+      });
+    }
+  }
+
+  return loggedEntries;
+}
+
 async function searchProvidersByRequest({
   requestId = null,
   keywords = '',
@@ -637,9 +801,22 @@ async function searchProvidersByRequest({
       const updatedRequestTags = requestId
         ? await autoAssignTagsToRequest({ requestId, tags: autoTags, keywords })
         : autoTags;
+      const autoOutreachLogs = await recordAutoOutreachLogs({
+        requestId,
+        keywords,
+        location,
+        results: cached.payload.results || []
+      });
       const durationMs = Math.max(1, Date.now() - startedAt);
       console.log(`[AGENT SEARCH CACHE HIT] ${cached.payload.count} sonuç (${durationMs}ms)`);
-      return { ...cached.payload, durationMs, cached: true, updatedRequestTags };
+      return {
+        ...cached.payload,
+        durationMs,
+        cached: true,
+        updatedRequestTags,
+        autoOutreachLogs,
+        autoGsmLogs: autoOutreachLogs
+      };
     }
     searchResultCache.delete(cacheKey);
   }
@@ -726,8 +903,15 @@ async function searchProvidersByRequest({
     keywords
   });
 
+  const autoOutreachLogs = await recordAutoOutreachLogs({
+    requestId,
+    keywords,
+    location,
+    results
+  });
+
   const durationMs = Date.now() - startedAt;
-  console.log(`[AGENT SEARCH DONE] ${results.length} sonuç | autoTags=[${autoTags.join(',')}] (${durationMs}ms)`);
+  console.log(`[AGENT SEARCH DONE] ${results.length} sonuç | autoTags=[${autoTags.join(',')}] | autoOutreachLogs=${autoOutreachLogs.length} (${durationMs}ms)`);
 
   const responsePayload = {
     mode: 'live',
@@ -739,6 +923,8 @@ async function searchProvidersByRequest({
     analysis,
     autoTags,
     updatedRequestTags,
+    autoOutreachLogs,
+    autoGsmLogs: autoOutreachLogs,
     count: results.length,
     results
   };
