@@ -10,14 +10,21 @@ const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
 
 const DEFAULT_OUTREACH_TEMPLATES = {
   outreach_sms_template:
-    'Merhaba {providerName}, Mobool üzerinden {location} bölgesinde "{rawText}" konulu yeni bir talep/bildirim (#REQ-{requestId}) bulunmaktadır. {description}',
+    'Merhaba {providerName}, Mobool üzerinden {location} bölgesinde "{rawText}" konulu yeni bir talep/bildirim (#REQ-{requestId}) bulunmaktadır. {description}\nhttps://www.mobool.com',
   outreach_whatsapp_template:
-    'Merhaba {providerName}, *{location}* bölgesinde *"{rawText}"* konulu yeni bir talep/bildirim (#REQ-{requestId}) açılmıştır. {description} (Mobool)',
+    'Merhaba {providerName}, *{location}* bölgesinde *"{rawText}"* konulu yeni bir talep/bildirim (#REQ-{requestId}) açılmıştır. {description} (Mobool)\nhttps://www.mobool.com',
   outreach_email_template:
-    'Sayın {providerName},\n\nMobool platformu üzerinden {location} bölgesinde "{rawText}" (#REQ-{requestId}) ile ilgili yeni bir kayıt oluşturulmuştur.\n\n{description}\n\nMobool Operasyon',
+    'Sayın {providerName},\n\nMobool platformu üzerinden {location} bölgesinde "{rawText}" (#REQ-{requestId}) ile ilgili yeni bir kayıt oluşturulmuştur.\n\n{description}\n\nMobool Operasyon\nhttps://www.mobool.com',
   outreach_description_template:
     'Hizmet verebilirseniz uygunluk ve teklif/dönüş bilginizi paylaşmanızı rica ederiz.'
 };
+
+function ensureMoboolFooterUrl(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return 'https://www.mobool.com';
+  if (/https?:\/\/(www\.)?mobool\.com\/?/i.test(trimmed)) return trimmed;
+  return `${trimmed}\nhttps://www.mobool.com`;
+}
 
 function trLower(str) {
   return String(str || '').toLocaleLowerCase('tr-TR').trim();
@@ -689,7 +696,8 @@ async function recordAutoOutreachLogs({ requestId = null, keywords = '', locatio
     const renderedDescription = renderOutreachTemplate(
       dbTemplates.outreach_description_template,
       tplVars,
-      ''
+      '',
+      false
     );
 
     const gsmPhone = extractGsmPhoneForLog(item);
@@ -1159,7 +1167,7 @@ async function suggestOrMatchTags({ keywords = '', location = '', existingTags =
 // MESAJ ŞABLONU ÇÖZÜMLEYİCİ, SMS/E-POSTA SİMÜLASYONU & SAĞLAYICI KAYDI
 // =====================================================================
 
-function renderOutreachTemplate(templateStr, vars = {}, descriptionText = '') {
+function renderOutreachTemplate(templateStr, vars = {}, descriptionText = '', appendSiteUrl = true) {
   const base = String(templateStr || '').trim() || DEFAULT_OUTREACH_TEMPLATES.outreach_sms_template;
   const resolvedDesc = String(descriptionText || DEFAULT_OUTREACH_TEMPLATES.outreach_description_template).trim();
 
@@ -1172,10 +1180,12 @@ function renderOutreachTemplate(templateStr, vars = {}, descriptionText = '') {
     '{description}': resolvedDesc
   };
 
-  return Object.entries(map).reduce(
+  const rendered = Object.entries(map).reduce(
     (acc, [token, val]) => acc.split(token).join(val),
     base
   );
+
+  return appendSiteUrl ? ensureMoboolFooterUrl(rendered) : rendered;
 }
 
 async function getOutreachTemplatesFromDb() {
@@ -1453,15 +1463,22 @@ async function saveProviderAndSendOutreach({ candidate = {}, request = {}, chann
     entityType: candidate.entityType || 'OZEL'
   };
   const dbTemplates = await getOutreachTemplatesFromDb();
-  const renderedDescription = renderOutreachTemplate(dbTemplates.outreach_description_template, tplVars, '');
+  const renderedDescription = renderOutreachTemplate(
+    dbTemplates.outreach_description_template,
+    tplVars,
+    '',
+    false
+  );
 
-  const resolvedSmsMessage =
+  const resolvedSmsMessage = ensureMoboolFooterUrl(
     String(customMessage || '').trim() ||
-    renderOutreachTemplate(dbTemplates.outreach_sms_template, tplVars, renderedDescription);
+    renderOutreachTemplate(dbTemplates.outreach_sms_template, tplVars, renderedDescription)
+  );
 
-  const resolvedEmailMessage =
+  const resolvedEmailMessage = ensureMoboolFooterUrl(
     String(customMessage || '').trim() ||
-    renderOutreachTemplate(dbTemplates.outreach_email_template, tplVars, renderedDescription);
+    renderOutreachTemplate(dbTemplates.outreach_email_template, tplVars, renderedDescription)
+  );
 
   const dispatches = [];
   const warnings = [];
