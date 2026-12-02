@@ -403,6 +403,7 @@ async function runFastProviderSearch({ provider, apiKey, model, prompt, location
 
 const tableSchemaCache = new Map();
 let resolvedTagsTableName = null;
+let resolvedNotificationsTableName = null;
 
 async function getTableSchema(tableName) {
   if (tableSchemaCache.has(tableName)) return tableSchemaCache.get(tableName);
@@ -463,6 +464,18 @@ async function resolveTagsTable() {
   );
   resolvedTagsTableName = res.rows[0]?.table_name || 'lookup_tags';
   return resolvedTagsTableName;
+}
+
+async function resolveOutboundNotificationsTable() {
+  if (resolvedNotificationsTableName) return resolvedNotificationsTableName;
+  const res = await pool.query(
+    `SELECT table_name FROM information_schema.tables
+     WHERE table_schema = 'public' AND table_name IN ('outbound_notifications', 'notifications')
+     ORDER BY CASE WHEN table_name = 'outbound_notifications' THEN 0 ELSE 1 END
+     LIMIT 1`
+  );
+  resolvedNotificationsTableName = res.rows[0]?.table_name || 'outbound_notifications';
+  return resolvedNotificationsTableName;
 }
 
 async function confirmAndSaveTag({ tag_name, keywords = [] }) {
@@ -620,7 +633,8 @@ function extractGsmPhoneForLog(item = {}) {
 }
 
 async function insertSimulatedNotificationLog({ requestId, recipient, recipientType, body, status }) {
-  const schema = await getTableSchema('notifications');
+  const tableName = await resolveOutboundNotificationsTable();
+  const schema = await getTableSchema(tableName);
   if (schema.size === 0) return null;
 
   const record = {};
@@ -629,17 +643,23 @@ async function insertSimulatedNotificationLog({ requestId, recipient, recipientT
     if (!Number.isNaN(numId)) record.request_id = numId;
   }
   if (schema.has('recipient_phone')) record.recipient_phone = String(recipient || '').trim();
+  else if (schema.has('recipient')) record.recipient = String(recipient || '').trim();
+
   if (schema.has('recipient_type')) record.recipient_type = recipientType || 'PROVIDER';
   if (schema.has('channel')) record.channel = recipientType || 'SMS';
+
   if (schema.has('message_body')) record.message_body = String(body || '').trim();
+  else if (schema.has('body')) record.body = String(body || '').trim();
+
   if (schema.has('sent_status')) record.sent_status = status || 'SIMULATED_SENT';
+  else if (schema.has('status')) record.status = status || 'SIMULATED_SENT';
 
   const keys = Object.keys(record);
   if (keys.length === 0) return null;
 
   const placeholders = keys.map((_, idx) => `$${idx + 1}`).join(', ');
   const res = await pool.query(
-    `INSERT INTO notifications (${keys.join(', ')}) VALUES (${placeholders}) RETURNING *`,
+    `INSERT INTO ${tableName} (${keys.join(', ')}) VALUES (${placeholders}) RETURNING *`,
     keys.map((k) => record[k])
   );
   return res.rows[0] || null;
@@ -1233,22 +1253,15 @@ async function sendEmailAdapter({ to, subject, message, requestId, providerName 
 
 async function logNotificationToDb({ requestId, recipient, body, status }) {
   try {
-    const schema = await getTableSchema('notifications');
-    if (schema.size === 0) return;
-
-    const record = {};
-    if (schema.has('request_id') && requestId) record.request_id = Number(requestId) || null;
-    if (schema.has('recipient_phone')) record.recipient_phone = recipient;
-    if (schema.has('recipient_type')) record.recipient_type = 'PROVIDER';
-    if (schema.has('message_body')) record.message_body = body;
-    if (schema.has('sent_status')) record.sent_status = status;
-
-    const keys = Object.keys(record);
-    if (keys.length === 0) return;
-    const placeholders = keys.map((_, idx) => `$${idx + 1}`).join(', ');
-    await pool.query(`INSERT INTO notifications (${keys.join(', ')}) VALUES (${placeholders})`, keys.map((k) => record[k]));
+    await insertSimulatedNotificationLog({
+      requestId,
+      recipient,
+      recipientType: 'PROVIDER',
+      body,
+      status
+    });
   } catch (err) {
-    console.warn('[AGENT OUTREACH] notifications log yazma uyarısı:', err.message);
+    console.warn('[AGENT OUTREACH] outbound_notifications log yazma uyarısı:', err.message);
   }
 }
 
