@@ -10,11 +10,11 @@ const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
 
 const DEFAULT_OUTREACH_TEMPLATES = {
   outreach_sms_template:
-    'Merhaba {providerName}, Mobool üzerinden {location} bölgesinde "{rawText}" konulu yeni bir talep/bildirim (#REQ-{requestId}) bulunmaktadır. {description}\nhttps://www.mobool.com',
+    'Merhaba! Mobool, ihtiyaç sahipleriyle ürün ve hizmet sağlayıcılarını hızlı, kolay ve doğrudan buluşturan yeni nesil bir platformdur. {lokasyon} bölgesinde size uygun bir {talep_konusu} talebi bulunmaktadır. {description}\nhttps://www.mobool.com',
   outreach_whatsapp_template:
-    'Merhaba {providerName}, *{location}* bölgesinde *"{rawText}"* konulu yeni bir talep/bildirim (#REQ-{requestId}) açılmıştır. {description} (Mobool)\nhttps://www.mobool.com',
+    'Merhaba {providerName}, *{lokasyon}* bölgesinde size uygun bir *{talep_konusu}* talebi bulunmaktadır. {description} (Mobool)\nhttps://www.mobool.com',
   outreach_email_template:
-    'Sayın {providerName},\n\nMobool platformu üzerinden {location} bölgesinde "{rawText}" (#REQ-{requestId}) ile ilgili yeni bir kayıt oluşturulmuştur.\n\n{description}\n\nMobool Operasyon\nhttps://www.mobool.com',
+    'Sayın {providerName},\n\nMobool platformu üzerinden {lokasyon} bölgesinde "{talep_konusu}" (#REQ-{requestId}) ile ilgili yeni bir kayıt oluşturulmuştur.\n\n{description}\n\nMobool Operasyon\nhttps://www.mobool.com',
   outreach_description_template:
     'Hizmet verebilirseniz uygunluk ve teklif/dönüş bilginizi paylaşmanızı rica ederiz.'
 };
@@ -678,16 +678,16 @@ async function recordAutoOutreachLogs({ requestId = null, keywords = '', locatio
 
   const dbTemplates = await getOutreachTemplatesFromDb();
   const reqIdText = requestId ? String(requestId).trim() : '-';
-  const locText = String(location || 'bölgeniz').trim();
   const rawText = String(keywords || 'hizmet talebi').trim();
 
   const loggedEntries = [];
 
   for (const item of list) {
     const providerName = String(item.name || 'Sağlayıcı').trim();
+    const regionLoc = extractRegionDistrict(location || item.location);
     const tplVars = {
       providerName,
-      location: item.location || locText,
+      location: regionLoc,
       rawText,
       requestId: reqIdText,
       entityType: item.entityType || 'OZEL'
@@ -772,7 +772,7 @@ async function recordAutoOutreachLogs({ requestId = null, keywords = '', locatio
 
       await sendEmailAdapter({
         to: emailAddr,
-        subject: `Mobool Yeni Talep / Bildirim (#REQ-${reqIdText}) - ${tplVars.location}`,
+        subject: `Mobool Yeni Talep / Bildirim (#REQ-${reqIdText}) - ${regionLoc}`,
         message: filledEmail,
         requestId: reqIdText,
         providerName
@@ -1167,23 +1167,56 @@ async function suggestOrMatchTags({ keywords = '', location = '', existingTags =
 // MESAJ ŞABLONU ÇÖZÜMLEYİCİ, SMS/E-POSTA SİMÜLASYONU & SAĞLAYICI KAYDI
 // =====================================================================
 
+function extractRegionDistrict(locationStr) {
+  const clean = String(locationStr || '').trim();
+  if (!clean) return 'bölgeniz';
+
+  const withoutZip = clean.replace(/\b\d{5}\b/g, '').trim();
+  const parts = withoutZip
+    .split(/[,/|-]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  const filtered = parts.filter(
+    (p) => !/\b(sokak|sok\.|sk\.|cadde|caddesi|cad\.|cd\.|bulvar|bulvarı|blv\.|no:|no\b|kat:|daire:|d:|apt\.|sitesi|blok)\b/i.test(p)
+  );
+
+  const usable = filtered.length > 0 ? filtered : parts;
+  if (usable.length >= 2) {
+    return usable.slice(-2).join(', ');
+  }
+  return usable[0] || 'bölgeniz';
+}
+
 function renderOutreachTemplate(templateStr, vars = {}, descriptionText = '', appendSiteUrl = true) {
   const base = String(templateStr || '').trim() || DEFAULT_OUTREACH_TEMPLATES.outreach_sms_template;
   const resolvedDesc = String(descriptionText || DEFAULT_OUTREACH_TEMPLATES.outreach_description_template).trim();
+  const regionText = extractRegionDistrict(vars.location);
+  const topicText = String(vars.rawText || vars.matchedTag || 'hizmet').trim();
+  const provText = String(vars.providerName || '').trim();
+  const reqIdText = String(vars.requestId || '-').trim();
 
   const map = {
-    '{providerName}': String(vars.providerName || '').trim(),
-    '{location}': String(vars.location || 'bölgeniz').trim(),
-    '{rawText}': String(vars.rawText || vars.matchedTag || 'hizmet talebi').trim(),
-    '{requestId}': String(vars.requestId || '-').trim(),
+    '{providerName}': provText,
+    '{saglayici_adi}': provText,
+    '{location}': regionText,
+    '{lokasyon}': regionText,
+    '{rawText}': topicText,
+    '{talep_konusu}': topicText,
+    '{requestId}': reqIdText,
+    '{talep_id}': reqIdText,
     '{entityType}': String(vars.entityType || 'OZEL').trim(),
-    '{description}': resolvedDesc
+    '{description}': resolvedDesc,
+    '{kayit_linki}': '',
+    '{kayitLinki}': ''
   };
 
-  const rendered = Object.entries(map).reduce(
+  let rendered = Object.entries(map).reduce(
     (acc, [token, val]) => acc.split(token).join(val),
     base
   );
+
+  rendered = rendered.replace(/[ \t]{2,}/g, ' ').replace(/\s+\n/g, '\n').trim();
 
   return appendSiteUrl ? ensureMoboolFooterUrl(rendered) : rendered;
 }
@@ -1453,11 +1486,11 @@ async function saveProviderAndSendOutreach({ candidate = {}, request = {}, chann
   const { provider, providerStatus } = await saveOrUpdateProvider({ candidate, request });
 
   const reqId = request?.id || '';
-  const reqLoc = String(request?.location || candidate.location || 'bölgeniz').trim();
-  const reqText = String(request?.raw_text || candidate.matchedTag || 'hizmet talebi').trim();
+  const regionLoc = extractRegionDistrict(request?.location || candidate.location);
+  const reqText = String(request?.raw_text || candidate.matchedTag || 'hizmet').trim();
   const tplVars = {
     providerName: name,
-    location: reqLoc,
+    location: regionLoc,
     rawText: reqText,
     requestId: reqId,
     entityType: candidate.entityType || 'OZEL'
@@ -1500,7 +1533,7 @@ async function saveProviderAndSendOutreach({ candidate = {}, request = {}, chann
 
   if (wantEmail) {
     if (validEmail) {
-      const subject = `Mobool Yeni Talep / Bildirim (#REQ-${reqId}) - ${reqLoc}`;
+      const subject = `Mobool Yeni Talep / Bildirim (#REQ-${reqId}) - ${regionLoc}`;
       const emailRes = await sendEmailAdapter({ to: validEmail, subject, message: resolvedEmailMessage, requestId: reqId, providerName: name });
       dispatches.push(emailRes);
       await logNotificationToDb({
